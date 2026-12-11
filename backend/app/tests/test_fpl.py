@@ -185,14 +185,39 @@ async def test_link_unknown_team_404(client, override_get_adapter, mock_fpl_adap
 
 
 @pytest.mark.asyncio
-async def test_link_team_already_owned_by_someone_else(client, override_get_adapter, mock_fpl_adapter):
+async def test_link_team_already_owned_by_someone_else(client, override_get_adapter, mock_fpl_adapter, db_session: AsyncSession):
     mock_fpl_adapter.get_entry.return_value = ENTRY
     first = await _signup(client, email="first@test.com")
     second = await _signup(client, email="second@test.com")
 
     assert (await client.post("/fpl/link", json={"team": "55555"}, headers=first)).status_code == 200
+    # Once the first account has proven ownership, nobody else can claim the team
+    owner = (await db_session.execute(select(models.User).where(models.User.email == "first@test.com"))).scalars().one()
+    owner.fpl_verified = True
+    await db_session.commit()
     resp = await client.post("/fpl/link", json={"team": "55555"}, headers=second)
     assert resp.status_code == status.HTTP_409_CONFLICT
+
+
+@pytest.mark.asyncio
+async def test_unverified_claim_cannot_squat_on_someone_elses_team(client, mock_fpl_adapter, verification_league, db_session: AsyncSession):
+    """Manager IDs are public. Linking one without verifying must not lock the
+    real owner out - and once the owner verifies, the squatter loses the link."""
+    mock_fpl_adapter.get_entry.return_value = ENTRY
+    squatter = await _signup(client, email="squatter@test.com")
+    owner = await _signup(client, email="owner@test.com")
+
+    assert (await client.post("/fpl/link", json={"team": "55555"}, headers=squatter)).status_code == 200
+    assert (await client.post("/fpl/link", json={"team": "55555"}, headers=owner)).status_code == 200
+
+    mock_fpl_adapter.get_entry.return_value = _entry_in_league(VERIFICATION_LEAGUE_ID)
+    resp = await client.post("/fpl/verify", headers=owner)
+    assert resp.status_code == status.HTTP_200_OK, resp.text
+    assert resp.json()["fpl_verified"] is True
+
+    squatter_me = (await client.get("/auth/me", headers=squatter)).json()
+    assert squatter_me["fpl_manager_id"] is None
+    assert (await client.post("/fpl/link", json={"team": "55555"}, headers=squatter)).status_code == status.HTTP_409_CONFLICT
 
 
 @pytest.mark.asyncio
@@ -280,9 +305,11 @@ async def test_get_bootstrap_success(client, override_get_adapter, mock_fpl_adap
 
 
 @pytest.mark.asyncio
-async def test_get_entry_public_success(client, override_get_adapter, mock_fpl_adapter):
-    """Test public endpoint /fpl/entry/{id}."""
-    resp = await client.get("/fpl/entry/12345")
+async def test_get_entry_requires_login(client, override_get_adapter, mock_fpl_adapter, make_user):
+    """/fpl/entry/{id} is not an anonymous proxy to FPL."""
+    assert (await client.get("/fpl/entry/12345")).status_code == status.HTTP_401_UNAUTHORIZED
+    user = await make_user()
+    resp = await client.get("/fpl/entry/12345", headers=user["headers"])
     assert resp.status_code == status.HTTP_200_OK
     assert "entry" in resp.json()
 
@@ -311,7 +338,10 @@ async def test_get_my_picks_unauthorized_no_jwt(client, override_get_adapter):
 
 # --- League / payment gating ---
 
-async def _paid_and_free_league_codes(client, auth_headers):
+async def _paid_and_free_league_codes(client, auth_headers, fund):
+    # The creator joins their own league, so they pay its entry fee too
+    creator = (await client.get("/auth/me", headers=auth_headers)).json()
+    await fund(creator["id"], 50000)
     paid = await client.post("/leagues/", json={"name": "Paid", "entry_fee_cents": 50000}, headers=auth_headers)
     free = await client.post("/leagues/", json={"name": "Free"}, headers=auth_headers)
     assert paid.status_code == free.status_code == status.HTTP_201_CREATED
@@ -319,8 +349,8 @@ async def _paid_and_free_league_codes(client, auth_headers):
 
 
 @pytest.mark.asyncio
-async def test_unlinked_user_cannot_join_any_league(client, auth_headers, make_user):
-    paid, free = await _paid_and_free_league_codes(client, auth_headers)
+async def test_unlinked_user_cannot_join_any_league(client, auth_headers, make_user, fund):
+    paid, free = await _paid_and_free_league_codes(client, auth_headers, fund)
     user = await make_user(linked=False)
     for league in (paid, free):
         resp = await client.post("/leagues/join", json={"code": league["code"]}, headers=user["headers"])
@@ -328,8 +358,8 @@ async def test_unlinked_user_cannot_join_any_league(client, auth_headers, make_u
 
 
 @pytest.mark.asyncio
-async def test_unverified_user_can_join_free_but_not_paid_league(client, auth_headers, make_user):
-    paid, free = await _paid_and_free_league_codes(client, auth_headers)
+async def test_unverified_user_can_join_free_but_not_paid_league(client, auth_headers, make_user, fund):
+    paid, free = await _paid_and_free_league_codes(client, auth_headers, fund)
     user = await make_user(verified=False)
 
     resp = await client.post("/leagues/join", json={"code": free["code"]}, headers=user["headers"])
@@ -346,14 +376,3 @@ async def test_unverified_user_cannot_create_paid_league(client, override_get_ad
     assert resp.status_code == status.HTTP_403_FORBIDDEN
     resp = await client.post("/leagues/", json={"name": "Free"}, headers=user["headers"])
     assert resp.status_code == status.HTTP_201_CREATED
-
-
-@pytest.mark.asyncio
-async def test_unverified_user_cannot_contribute(client, auth_headers, create_league, make_user):
-    user = await make_user(verified=False)
-    resp = await client.post(
-        "/payments/leagues/contribute",
-        json={"league_id": create_league["id"], "amount_cents": 1000},
-        headers=user["headers"],
-    )
-    assert resp.status_code == status.HTTP_403_FORBIDDEN

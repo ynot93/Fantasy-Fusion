@@ -20,7 +20,9 @@ def sent_emails(monkeypatch):
     sent = []
 
     async def fake_send_email(to, subject, body):
-        sent.append({"to": to, "subject": subject, "body": body})
+        # Signup also sends an address-confirmation email; these tests are about resets
+        if "password" in subject.lower():
+            sent.append({"to": to, "subject": subject, "body": body})
 
     monkeypatch.setattr(auth_routes, "send_email", fake_send_email)
     return sent
@@ -33,7 +35,7 @@ async def _signup(client, email=EMAIL, password=OLD_PASSWORD):
 
 
 def _token_from(email_body: str) -> str:
-    match = re.search(r"/reset-password\?token=(\S+)", email_body)
+    match = re.search(r"/l/reset-password#token=(\S+)", email_body)
     assert match, email_body
     return match.group(1)
 
@@ -55,7 +57,9 @@ async def test_request_sends_link_to_frontend(client, sent_emails):
     assert resp.status_code == status.HTTP_202_ACCEPTED
     assert len(sent_emails) == 1
     assert sent_emails[0]["to"] == EMAIL
-    assert f"{settings.FRONTEND_URL}/reset-password?token=" in sent_emails[0]["body"]
+    # A real path (so the mobile apps can claim it) with the token in the fragment
+    # (so it never reaches a web server's logs)
+    assert f"{settings.FRONTEND_URL}/l/reset-password#token=" in sent_emails[0]["body"]
 
 
 @pytest.mark.asyncio

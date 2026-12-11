@@ -12,6 +12,7 @@ import Signup from './pages/Signup';
 import LinkFpl from './pages/LinkFpl';
 import ForgotPassword from './pages/ForgotPassword';
 import ResetPassword from './pages/ResetPassword';
+import VerifyEmail from './pages/VerifyEmail';
 import TermsOfService from './pages/TermsOfService';
 import PrivacyPolicy from './pages/PrivacyPolicy';
 import ResponsibleGaming from './pages/ResponsibleGaming';
@@ -24,8 +25,6 @@ import UserManagement from './pages/admin/UserManagement';
 import LeagueManagement from './pages/admin/LeagueManagement';
 import Transactions from './pages/admin/Transactions';
 import ContentManagement from './pages/admin/ContentManagement';
-import Reports from './pages/admin/Reports';
-import SystemSettings from './pages/admin/SystemSettings';
 import LeagueDetailPage from './pages/admin/LeagueDetailPage';
 
 
@@ -43,8 +42,6 @@ function App() {
             <Route path="/admin/leagues/:leagueId" element={<ProtectedRoute roles={['admin', 'super_admin']}><LeagueDetailPage /></ProtectedRoute>} />
             <Route path="/admin/transactions" element={<ProtectedRoute roles={['admin', 'super_admin']}><Transactions /></ProtectedRoute>} />
             <Route path="/admin/content" element={<ProtectedRoute roles={['admin', 'super_admin']}><ContentManagement /></ProtectedRoute>} />
-            <Route path="/admin/reports" element={<ProtectedRoute roles={['admin', 'super_admin']}><Reports /></ProtectedRoute>} />
-            <Route path="/admin/settings" element={<ProtectedRoute roles={['admin', 'super_admin']}><SystemSettings /></ProtectedRoute>} />
         </Routes>
       </AdminLayout>
     )
@@ -64,6 +61,7 @@ function App() {
           <Route path="/signup" element={<Signup />} />
           <Route path="/forgot-password" element={<ForgotPassword />} />
           <Route path="/reset-password" element={<ResetPassword />} />
+          <Route path="/verify-email" element={<VerifyEmail />} />
           <Route path="/link-fpl" element={<ProtectedRoute><LinkFpl /></ProtectedRoute>} />
           <Route path="/terms" element={<TermsOfService />} />
           <Route path="/privacy" element={<PrivacyPolicy />} />

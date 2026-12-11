@@ -1,27 +1,34 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, status, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List
-from app.api.deps import get_db
-from app.api.deps import get_current_user, get_current_verified_fpl_user
+from app.api.deps import get_db, get_current_user, get_current_email_verified_user
+from app.core.rate_limit import payment_rate_limiter
 from app.db.payments.service import PaymentsService
+from app.db.payments.interfaces import PaymentError, ProviderError
 from app.db.payments import schemas as PaymentSchema
-from app.db.payments.models import Provider
+from app.db.payments import crud as pay_crud
 
 router = APIRouter()
 
 def get_payments_service() -> PaymentsService:
-    from ...db.payments.providers.mpesa_provider import MpesaProvider
-    from ...db.payments.providers.stripe_provider import StripeProvider
+    from app.db.payments.providers.mpesa_provider import MpesaProvider
 
-    return PaymentsService({
-        "MPESA": MpesaProvider(),
-        "STRIPE": StripeProvider(),
-    })
+    return PaymentsService({"MPESA": MpesaProvider()})
+
+
+def _require_phone(user) -> str:
+    if not user.phone_number:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Add your M-Pesa phone number to your profile first.",
+        )
+    return user.phone_number
+
 
 @router.get("/wallet", response_model=PaymentSchema.WalletResponse)
 async def get_wallet(db: AsyncSession = Depends(get_db), user=Depends(get_current_user)):
-    from ...db.payments.crud import get_or_create_wallet
-    wallet = await get_or_create_wallet(db, user.id)
+    wallet = await pay_crud.get_or_create_wallet(db, user.id)
+    await db.commit()
     return wallet
 
 @router.get("/transactions", response_model=List[PaymentSchema.TransactionResponse])
@@ -31,76 +38,59 @@ async def list_transactions(
     db: AsyncSession = Depends(get_db),
     user=Depends(get_current_user),
 ):
-    from ...db.payments.crud import list_transactions_for_user
-    return await list_transactions_for_user(db, user.id, limit=limit, offset=offset)
+    return await pay_crud.list_transactions_for_user(db, user.id, limit=limit, offset=offset)
+
+@router.get("/transactions/{transaction_id}", response_model=PaymentSchema.TransactionResponse)
+async def get_transaction(
+    transaction_id: int,
+    db: AsyncSession = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    """One of the caller's own transactions - what a client polls after starting a
+    deposit. Someone else's id answers 404, the same as an id that doesn't exist."""
+    tx = await pay_crud.get_transaction_for_user(db, transaction_id, user.id)
+    if tx is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaction not found")
+    return tx
 
 @router.post("/wallet/deposit", response_model=PaymentSchema.DepositInitResponse, status_code=201)
 async def deposit(
     req: PaymentSchema.DepositRequest,
     db: AsyncSession = Depends(get_db),
     svc: PaymentsService = Depends(get_payments_service),
-    user=Depends(get_current_user)
+    user=Depends(get_current_email_verified_user),
 ):
-    tx, meta = await svc.init_deposit(
-        db,
-        user_id=user.id,
-        amount_cents=req.amount_cents,
-        currency=req.currency,
-        provider=req.provider,
-        idempotency_key=req.idempotency_key
-    )
-    return PaymentSchema.DepositInitResponse(
-        transaction_id=tx.id,
-        status=tx.status.value,
-        provider_client_secret=meta.get("client_secret")
-    )
+    """Starts an M-Pesa STK push to the phone number on the user's profile."""
+    phone = _require_phone(user)
+    payment_rate_limiter.check(f"user:{user.id}")
+    try:
+        tx = await svc.init_deposit(
+            db, user_id=user.id, amount_cents=req.amount_cents, phone=phone, idempotency_key=req.idempotency_key,
+        )
+    except PaymentError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except ProviderError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+    return PaymentSchema.DepositInitResponse(transaction_id=tx.id, status=tx.status.value)
 
-@router.post("/wallet/withdraw", status_code=201)
+@router.post("/wallet/withdraw", response_model=PaymentSchema.WithdrawResponse, status_code=201)
 async def withdraw(
     req: PaymentSchema.WithdrawRequest,
     db: AsyncSession = Depends(get_db),
     svc: PaymentsService = Depends(get_payments_service),
-    user=Depends(get_current_user)
+    user=Depends(get_current_user),
 ):
+    """Sends money to the phone number on the user's own profile - never to a
+    number supplied with the request."""
+    phone = _require_phone(user)
+    payment_rate_limiter.check(f"user:{user.id}")
     try:
-        tx, meta = await svc.withdraw(
-            db,
-            user_id=user.id,
-            amount_cents=req.amount_cents,
-            provider=req.provider,
-            destination=req.destination,
-            idempotency_key=req.idempotency_key
+        tx = await svc.withdraw(
+            db, user_id=user.id, amount_cents=req.amount_cents, phone=phone, idempotency_key=req.idempotency_key,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    
-    return {"transaction_id": tx.id, "provider_ref": tx.provider_ref, "status": tx.status.value, **(meta or {})}
-
-@router.post("/leagues/contribute", status_code=201)
-async def contribute(
-    req: PaymentSchema.LeagueContributionRequest,
-    db: AsyncSession = Depends(get_db),
-    svc: PaymentsService = Depends(get_payments_service),
-    user=Depends(get_current_verified_fpl_user)
-):
-    tx = await svc.contribute_to_league(
-        db,
-        user_id=user.id,
-        league_id=req.league_id,
-        amount_cents=req.amount_cents
-    )
-    return {"transaction_id": tx.id, "status": tx.status.value}
-
-@router.post("/leagues/payout", status_code=201)
-async def payout(
-    req: PaymentSchema.PayoutRequest,
-    db: AsyncSession = Depends(get_db),
-    svc: PaymentsService = Depends(get_payments_service),
-    user=Depends(get_current_user)
-):
-    # authorize only league admin in real code; here we assume authorized
-    try:
-        tx = await svc.payout_winner(db, league_id=req.league_id, winner_user_id=req.winner_user_id)
-        return {"transaction_id": tx.id, "status": tx.status.value, "amount_cents": tx.amount_cents}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except PaymentError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except ProviderError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
+    # provider_ref is deliberately not returned: it is what a callback is matched on.
+    return PaymentSchema.WithdrawResponse(transaction_id=tx.id, status=tx.status.value)

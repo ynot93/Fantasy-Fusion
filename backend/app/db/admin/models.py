@@ -1,7 +1,7 @@
 # app/db/admin/models.py
 from __future__ import annotations
-from sqlalchemy.orm import Mapped, mapped_column, relationship
-from sqlalchemy import String, Integer, ForeignKey, DateTime, func, JSON, Enum, Text
+from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import String, Integer, ForeignKey, DateTime, func, JSON, Text
 from app.db.database import Base
 
 class LeaguePayout(Base):

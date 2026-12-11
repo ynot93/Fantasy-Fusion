@@ -4,12 +4,8 @@ import {
   TrophyIcon,
   UsersIcon,
   BarChartIcon,
-  SettingsIcon,
   DollarSignIcon,
-  DatabaseIcon,
-  FileTextIcon,
   EditIcon,
-  LifeBuoyIcon,
   LogOutIcon
 } from '../Icons';
 
@@ -27,8 +23,6 @@ const AdminSidebar: React.FC = () => {
     { to: '/admin/leagues', icon: TrophyIcon, label: 'League Management' },
     { to: '/admin/transactions', icon: DollarSignIcon, label: 'Transactions' },
     { to: '/admin/content', icon: EditIcon, label: 'Content (CMS)' },
-    { to: '/admin/reports', icon: FileTextIcon, label: 'Reports & Analytics' },
-    { to: '/admin/settings', icon: SettingsIcon, label: 'System Settings' },
   ];
 
   return (
@@ -46,13 +40,9 @@ const AdminSidebar: React.FC = () => {
         ))}
       </nav>
       <div className="mt-auto space-y-2">
-         <a href="https://fpl-nexus.com/help" target="_blank" rel="noopener noreferrer" className={navLinkClasses({isActive: false})}>
-            <LifeBuoyIcon className="w-5 h-5 mr-3" />
-            Help & Support
-         </a>
-         <NavLink to="/" className={navLinkClasses}>
+         <NavLink to="/dashboard" className={navLinkClasses({isActive: false})}>
             <LogOutIcon className="w-5 h-5 mr-3" />
-            Logout
+            Back to app
          </NavLink>
       </div>
     </aside>

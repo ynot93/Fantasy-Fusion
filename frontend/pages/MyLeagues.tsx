@@ -187,7 +187,7 @@ const MyLeagues: React.FC = () => {
                         <TrophyIcon className="w-5 h-5 mr-2 text-yellow-400" /> Prize: Ksh {selectedLeague.prizePool.toLocaleString()}
                      </div>
                      <div className="flex items-center">
-                        <UsersIcon className="w-5 h-5 mr-2 text-brand-primary-accent" /> {selectedLeague.members.length}{selectedLeague.maxMembers !== null ? ` / ${selectedLeague.maxMembers}` : ''} Members
+                        <UsersIcon className="w-5 h-5 mr-2 text-brand-primary-accent" /> {selectedLeague.memberCount}{selectedLeague.maxMembers !== null ? ` / ${selectedLeague.maxMembers}` : ''} Members
                      </div>
                   </div>
                   {selectedLeague.members && <Leaderboard members={selectedLeague.members} />}

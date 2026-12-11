@@ -18,7 +18,8 @@ logger = logging.getLogger(__name__)
 @router.get("/bootstrap", summary="Get all static data (players, teams, elements)")
 async def get_bootstrap_data(adapter: FPLAdapter = Depends(get_fpl_adapter)):
     """
-    Fetches global, cached FPL data. No authentication required.
+    Fetches global, cached FPL data. No authentication required: it is one
+    cached document, so anonymous callers can't make us hit FPL any harder.
     """
     try:
         data = await adapter.bootstrap_static()
@@ -31,10 +32,13 @@ async def get_bootstrap_data(adapter: FPLAdapter = Depends(get_fpl_adapter)):
 @router.get("/entry/{entry_id}", summary="Get public profile summary for any FPL manager.")
 async def get_public_entry_details(
     entry_id: int,
-    adapter: FPLAdapter = Depends(get_fpl_adapter)
+    adapter: FPLAdapter = Depends(get_fpl_adapter),
+    _user: models.User = Depends(get_current_user),
 ):
     """
-    Returns the public data for a given FPL Manager ID (entry_id).
+    Returns the public data for a given FPL Manager ID (entry_id). Requires a
+    login: each new ID is a fresh request to FPL from our address, so this is
+    not left open as an anonymous proxy.
     """
     try:
         data = await adapter.get_entry(entry_id)
@@ -76,7 +80,9 @@ async def link_fpl_team(
     except Exception:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="FPL service currently unavailable.")
 
-    owner = await crud.get_user_by_fpl_manager_id(db, manager_id)
+    # Only a *verified* link blocks others. Manager IDs are public, so an
+    # unverified claim by someone else must not lock the real owner out.
+    owner = await crud.get_verified_user_by_fpl_manager_id(db, manager_id)
     if owner and owner.id != user.id:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="That FPL team is already linked to another account.")
 
@@ -130,9 +136,16 @@ async def verify_fpl_team(
             detail="We couldn't find your team in the verification league yet. Join it on FPL, then try again.",
         )
 
+    # Ownership is now proven: anyone else who merely claimed this team loses the claim
+    await crud.release_unverified_fpl_claims(db, user.fpl_manager_id, keep_user_id=user.id)
     user.fpl_verified = True
     user.fpl_verified_at = datetime.now(timezone.utc)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        # Someone else verified the same team in the same instant
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="That FPL team is already linked to another account.")
     await db.refresh(user)
     return user
 

@@ -1,0 +1,51 @@
+# Local development stack: Postgres + API + built frontend.
+#
+#   cp backend/.env.example backend/.env    # then fill in the M-Pesa values
+#   docker compose up --build
+#
+# API:      http://localhost:8000   (docs at /docs)
+# Frontend: http://localhost:3000
+#
+# Not a production deployment: the database password below is a local default.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: fantasy
+      POSTGRES_PASSWORD: fantasy-local-only
+      POSTGRES_DB: fantasy_fusion
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fantasy -d fantasy_fusion"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: ./backend
+    env_file: ./backend/.env
+    environment:
+      # Override whatever .env says so the API talks to the compose database
+      DATABASE_URL: postgresql+asyncpg://fantasy:fantasy-local-only@db:5432/fantasy_fusion
+      SYNC_DATABASE_URL: postgresql+psycopg2://fantasy:fantasy-local-only@db:5432/fantasy_fusion
+      CORS_ORIGINS: '["http://localhost:3000"]'
+      FRONTEND_URL: http://localhost:3000
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_BASE_URL: http://localhost:8000
+    depends_on:
+      - api
+    ports:
+      - "3000:80"
+
+volumes:
+  pgdata:

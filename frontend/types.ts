@@ -4,6 +4,10 @@ export interface AuthUser {
   id: string;
   email: string;
   username: string;
+  // false until the user opens the confirmation link emailed at signup; required to deposit
+  emailVerified: boolean;
+  // M-Pesa number (2547XXXXXXXX) deposits are requested from and withdrawals are sent to
+  phoneNumber: string | null;
   // null until the user links an FPL team on /link-fpl
   fplManagerId: number | null;
   // true once ownership is proven via the verification league; required for paid leagues
@@ -28,48 +32,58 @@ export interface Member {
   id: string;
   name: string;
   teamName: string;
+  // League score once the league has started; live gameweek points before that
   points: number;
+  // Position in the league (ties share a rank); null until the league has been scored
+  rank: number | null;
   isCurrentUser?: boolean;
 }
 
+export type LeagueStatus = 'open' | 'ongoing' | 'completed' | 'cancelled';
+
+export const LEAGUE_STATUS_LABELS: Record<LeagueStatus, string> = {
+  open: 'Open',
+  ongoing: 'Ongoing',
+  completed: 'Completed',
+  cancelled: 'Cancelled',
+};
+
+export const LEAGUE_STATUS_COLORS: Record<LeagueStatus, string> = {
+  open: 'bg-green-500/20 text-green-300',
+  ongoing: 'bg-blue-500/20 text-blue-300',
+  completed: 'bg-slate-500/20 text-slate-400',
+  cancelled: 'bg-red-500/20 text-red-300',
+};
+
+// Share of the pot per finishing place, in percent, e.g. { first: 60, second: 30, third: 10 }
+export type PrizeScheme = Record<string, number>;
+
 export interface League {
   id: string;
-  code: string;
+  // Invite code. Null for a private league the viewer isn't a member of.
+  code: string | null;
   name: string;
+  status: LeagueStatus;
   entryFee: number;
   maxMembers: number | null;
+  memberCount: number;
+  // Only populated on the detail view and for the viewer's own leagues
   members: Member[];
+  isMember: boolean;
   isPrivate: boolean;
   prizePool: number;
-}
-
-export interface UserProfile {
-  id: string;
-  name: string;
-  email: string;
-  fplTeamId: string;
-  avatarUrl: string;
-  teamName: string;
+  prizeScheme: PrizeScheme;
+  // FPL gameweeks the league is scored over (inclusive)
+  startEvent: number | null;
+  endEvent: number | null;
 }
 
 export interface FplSummary {
+    teamName: string;
     overallPoints: number;
     overallRank: number;
     totalPlayers: number;
     gameweekPoints: number;
-}
-
-export interface PlayerStat {
-  id: string;
-  name: string;
-  team: string;
-  position: 'GK' | 'DEF' | 'MID' | 'FWD';
-  price: number;
-  goals: number;
-  assists: number;
-  cleanSheets: number;
-  saves?: number; 
-  selectionPercent: number;
 }
 
 export interface Transaction {
@@ -78,10 +92,10 @@ export interface Transaction {
   description: string;
   amount: number;
   type: 'winnings' | 'deposit' | 'withdrawal' | 'entry_fee' | 'house_fee' | 'adjustment';
-  status: 'Completed' | 'Pending' | 'Failed';
+  status: 'Completed' | 'Pending' | 'Awaiting approval' | 'Failed';
 }
 
-// Added for Admin User Management
+// Admin User Management
 export type UserStatus = 'active' | 'suspended';
 export type UserRole = 'user' | 'admin' | 'super_admin';
 
@@ -95,9 +109,7 @@ export interface AdminUser {
   joinedDate: string;
 }
 
-// Added for Admin League Management
-export type LeagueStatus = 'open' | 'ongoing' | 'completed';
-
+// Admin League Management
 export interface AdminLeague {
   id: string;
   code: string;
@@ -110,106 +122,76 @@ export interface AdminLeague {
   participants: number;
   maxParticipants: number | null;
   prizePool: number;
+  // The platform's cut of the entry fees collected so far
+  houseCut: number;
+  prizeScheme: PrizeScheme;
   status: LeagueStatus;
+  startEvent: number | null;
+  endEvent: number | null;
+  // True once the pot has been paid out or refunded - it can't be paid again
+  isSettled: boolean;
   members: Member[];
 }
 
-// Added for Admin Transactions Page
+// Admin Transactions
 export interface AdminTransaction extends Transaction {
   user: {
     id: string;
     name: string;
+    email: string;
     avatarUrl: string;
   };
+  // Withdrawals: the M-Pesa number the money goes to
+  destination: string | null;
+  // Failure reason, rejection reason, or the reason given for an adjustment
+  note: string | null;
 }
 
-export interface FraudAlert {
-    id: string;
-    level: 'High' | 'Medium' | 'Low';
-    message: string;
-    timestamp: string;
-    userId: string;
+export interface FinanceSummary {
+  deposits: number;
+  withdrawals: number;
+  entryFees: number;
+  payouts: number;
+  houseCut: number;
+  walletsTotal: number;
+  potsTotal: number;
+  pendingWithdrawals: number;
+  awaitingApproval: number;
 }
 
-// Added for Admin CMS
-export interface HomepageContent {
-  heroTitle: string;
-  heroSubtitle: string;
-  bannerImageUrl: string;
+export interface AdminDashboardStats {
+  totalUsers: number;
+  activeLeagues: number;
+  houseCut: number;
+  transactionCount: number;
 }
 
-export interface Announcement {
+export interface HealthCheck {
+  name: string;
+  ok: boolean;
+  detail: string | null;
+}
+
+export interface SystemHealth {
+  status: 'ok' | 'degraded';
+  checks: HealthCheck[];
+}
+
+export interface AuditLogEntry {
+  id: string;
+  actorUserId: string;
+  action: string;
+  targetType: string;
+  targetId: string | null;
+  meta: Record<string, unknown> | null;
+  date: string;
+}
+
+// Admin CMS: a page of text addressed by its slug (e.g. "help-withdrawals")
+export interface ContentPage {
   id: string;
   title: string;
-  content: string;
-  date: string;
-  status: 'Published' | 'Draft';
-}
-
-export interface HelpArticle {
-  id: string;
-  question: string;
-  answer: string;
-  category: string;
-  lastUpdated: string;
-}
-
-// Added for Admin Reports & Analytics
-export interface UserTrendDataPoint {
-  period: 'DAU' | 'WAU' | 'MAU';
-  value: number;
-}
-
-export interface RetentionCohort {
-  cohort: string; // e.g., "Aug 1 - Aug 7"
-  newUsers: number;
-  weeklyRetention: (number | null)[]; // e.g., [100, 55.2, 43.1, ...] percentages
-}
-
-export interface TopLeague {
-  id: string;
-  name: string;
-  participants: number;
-  prizePool: number;
-}
-
-export interface TopPlayer {
-  id: string;
-  name: string;
-  avatarUrl: string;
-  totalWinnings: number;
-}
-
-export interface AnalyticsData {
-  userTrends: UserTrendDataPoint[];
-  retentionCohorts: RetentionCohort[];
-  topLeagues: TopLeague[];
-  topPlayers: TopPlayer[];
-}
-
-// Added for Admin System Settings
-export interface MyApiKeys {
-  fpl: string;
-  stripePublic: string;
-  stripeSecret: string;
-  mpesaKey: string;
-  mpesaSecret: string;
-}
-
-export interface BrandingSettings {
-  appName: string;
-  primaryColor: string;
-  secondaryColor: string;
-}
-
-export interface Backup {
-  id: string;
-  timestamp: string;
-  size: string;
-}
-
-export interface SystemSettingsData {
-  apiKeys: MyApiKeys;
-  branding: BrandingSettings;
-  backups: Backup[];
+  slug: string;
+  body: string;
+  updatedAt: string;
 }

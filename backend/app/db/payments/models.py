@@ -1,6 +1,6 @@
 from __future__ import annotations
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from sqlalchemy import String, Integer, BigInteger, Enum, ForeignKey, DateTime, func, UniqueConstraint, text
+from sqlalchemy import String, BigInteger, Enum, ForeignKey, DateTime, func, UniqueConstraint
 from app.db.database import Base
 import enum
 
@@ -14,12 +14,13 @@ class TxType(str, enum.Enum):
 
 class TxStatus(str, enum.Enum):
     PENDING = "PENDING"
+    # A large withdrawal whose funds are held until an admin approves or rejects it
+    AWAITING_APPROVAL = "AWAITING_APPROVAL"
     SUCCEEDED = "SUCCEEDED"
     FAILED = "FAILED"
 
 class Provider(str, enum.Enum):
     MPESA = "MPESA"
-    STRIPE = "STRIPE"
 
 class Wallet(Base):
     __tablename__ = "wallets"
@@ -42,6 +43,8 @@ class Transaction(Base):
     provider_ref: Mapped[str | None] = mapped_column(String(100), index=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(64), index=True)
     error: Mapped[str | None] = mapped_column(String(255))
+    # Withdrawals: the phone number the money is sent to, fixed at request time
+    destination: Mapped[str | None] = mapped_column(String(20))
     created_at: Mapped[DateTime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[DateTime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 

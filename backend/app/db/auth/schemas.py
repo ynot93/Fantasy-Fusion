@@ -18,6 +18,19 @@ class PasswordResetConfirm(BaseModel):
     password: str = Field(min_length=8, max_length=72)
 
 
+class EmailVerificationConfirm(BaseModel):
+    token: str
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str
+
+
+class ProfileUpdate(BaseModel):
+    # Safaricom mobile number in international format, no plus sign: 2547XXXXXXXX or 2541XXXXXXXX
+    phone_number: str = Field(pattern=r"^254[17]\d{8}$")
+
+
 class UserLogin(BaseModel):
     """Schema for user login."""
     email: EmailStr
@@ -31,6 +44,8 @@ class UserResponse(BaseModel):
     username: str
     fpl_manager_id: Optional[int] = None
     fpl_verified: bool = False
+    email_verified: bool = False
+    phone_number: Optional[str] = None
     role: str
     model_config = ConfigDict(from_attributes=True)
 

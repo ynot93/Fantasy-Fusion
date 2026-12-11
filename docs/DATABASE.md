@@ -83,19 +83,20 @@ All tables are defined by the SQLAlchemy models under `backend/app/db/<domain>/m
 
 | Table | Purpose |
 |---|---|
-| `users` | Accounts. `email` (unique, stored lowercase), bcrypt `hashed_password`, `role`, `status`, plus the linked FPL team: `fpl_manager_id` (unique, null until linked), `fpl_verified`, `fpl_verified_at`. |
-| `leagues` | Fantasy leagues. Unique `code` (invite code), `entry_fee_cents`, `is_private`, `max_members`, `status`, `prize_scheme` (JSON). |
+| `users` | Accounts. `email` (unique, stored lowercase), bcrypt `hashed_password`, `role`, `status`, `is_locked`, `email_verified`, `token_version` (bumped to end all sessions), `phone_number` (M-Pesa number), plus the linked FPL team: `fpl_manager_id`, `fpl_verified`, `fpl_verified_at`. An FPL team is unique **only among verified users** (partial unique index `uq_users_fpl_manager_id_verified`). |
+| `leagues` | Fantasy leagues. Unique `code` (invite code), `entry_fee_cents`, `is_private`, `max_members`, `status`, `prize_scheme` (JSON), `start_event`/`end_event` (FPL gameweeks scored, inclusive), `settled_at` (set once the pot is paid out or refunded). |
+| `league_standings` | One row per league member: `points` over the league's gameweeks (net of transfer hits), `rank`, `through_event`. Rewritten by the league engine. |
 | `league_members` | Many-to-many join between users and leagues. Rows are deleted along with their user or league (`ON DELETE CASCADE`). |
 | `wallets` | One per user; `balance_cents`. |
-| `transactions` | Wallet ledger: deposits, withdrawals, contributions, payouts, house fees, admin adjustments. Unique on `idempotency_key` and on `(provider, provider_ref)`. |
+| `transactions` | Wallet ledger: deposits, withdrawals, league entry fees, payouts, admin adjustments and refunds. `destination` is the phone a withdrawal is sent to. Unique on `idempotency_key` (stored prefixed with the user id) and on `(provider, provider_ref)`. |
 | `league_pots` | Each league's prize pot and house cut, in cents. |
-| `league_payouts` | Record of payouts made to league winners. |
+| `league_payouts` | One row per winner paid when a league is settled. |
 | `settings` | Admin key/value settings (JSON values). |
 | `admin_content` | CMS content (`slug` unique). |
 | `audit_logs` | Admin action log. |
 | `alembic_version` | Alembic's bookkeeping: the single revision the database is at. |
 
-Enum types: `role` (`user`, `admin`, `super_admin`), `userstatus` (`active`, `suspended`), `leaguestatus` (`open`, `ongoing`, `completed`), `txtype`, `txstatus`, `provider` (`MPESA`, `STRIPE`).
+Enum types: `role` (`user`, `admin`, `super_admin`), `userstatus` (`active`, `suspended`), `leaguestatus` (`open`, `ongoing`, `completed`, `cancelled`), `txtype`, `txstatus` (`PENDING`, `AWAITING_APPROVAL`, `SUCCEEDED`, `FAILED`), `provider` (`MPESA`).
 
 **All money is stored in minor units (cents) as integers.** `ADJUSTMENT` transactions carry their own sign. Every other transaction type stores a positive amount, and the type gives the direction.
 
@@ -112,12 +113,12 @@ alembic revision --autogenerate -m "describe it"  # generate a migration from mo
 alembic check                                     # exits non-zero if models and DB have drifted
 ```
 
-History starts from a single baseline revision, `34626e6c8489`, which creates the whole schema. `alembic upgrade head` on an empty database therefore gives you a complete, working schema.
+History starts from a baseline revision, `34626e6c8489`, which creates the whole original schema; later revisions build on it (`a1c7e52d9f04` removes Stripe from the `provider` enum, `b2d8f6a3c715` adds account hardening, withdrawal approval, league gameweeks and standings). `alembic upgrade head` on an empty database gives you a complete, working schema — CI runs exactly that on every push.
 
 **Workflow for a schema change:**
 1. Edit the model(s).
 2. Run `alembic revision --autogenerate -m "..."`.
-3. **Read the generated file.** Autogenerate misses server defaults and enum value changes. For Postgres enums, `downgrade()` must also drop any enum type it no longer needs, because dropping a table leaves its enums behind (see the baseline for the pattern).
+3. **Read the generated file.** Autogenerate misses server defaults and enum value changes. A new enum value needs a hand-written `ALTER TYPE … ADD VALUE` inside `op.get_context().autocommit_block()` (see `b2d8f6a3c715`); Postgres cannot remove one without rebuilding the type (see `a1c7e52d9f04`). For Postgres enums, `downgrade()` must also drop any enum type it no longer needs, because dropping a table leaves its enums behind (see the baseline for the pattern).
 4. Run `alembic upgrade head`, then `alembic check`. The check should report no changes.
 5. Commit the migration together with the model change.
 

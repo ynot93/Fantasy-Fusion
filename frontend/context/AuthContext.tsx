@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { AuthUser } from '../types';
 import { fantasyApi } from '../services/fantasyApi';
-import { setTokenGetter, setUnauthorizedHandler } from '../services/http';
+import { setTokenGetter, setUnauthorizedHandler, setSessionRefresher } from '../services/http';
 
 const STORAGE_KEY = 'fantasyFusion.auth';
 
@@ -54,24 +54,36 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   authRef.current = auth;
 
   const logout = useCallback(() => {
+    authRef.current = null;
     setAuth(null);
     writeStoredAuth(null);
+  }, []);
+
+  const storeSession = useCallback((next: StoredAuth) => {
+    // Update the ref immediately too: a request retried right after a token
+    // refresh must not read the old token while React re-renders.
+    authRef.current = next;
+    setAuth(next);
+    writeStoredAuth(next);
+    return next.user;
   }, []);
 
   useEffect(() => {
     setTokenGetter(() => authRef.current?.accessToken ?? null);
     setUnauthorizedHandler(() => logout());
+    setSessionRefresher(async () => {
+      const current = authRef.current;
+      if (!current?.refreshToken) return null;
+      const next = await fantasyApi.refreshSession(current.refreshToken);
+      storeSession(next);
+      return next.accessToken;
+    });
     return () => {
       setTokenGetter(null);
       setUnauthorizedHandler(null);
+      setSessionRefresher(null);
     };
-  }, [logout]);
-
-  const storeSession = useCallback((next: StoredAuth) => {
-    setAuth(next);
-    writeStoredAuth(next);
-    return next.user;
-  }, []);
+  }, [logout, storeSession]);
 
   const login = useCallback(async (email: string, password: string) => {
     return storeSession(await fantasyApi.login(email, password));
@@ -95,9 +107,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return user;
   }, [setUser]);
 
-  // Sessions stored before fplVerified existed lack it; pick up the current user shape once on load
+  // The stored user can be stale (verified an email in another tab, suspended
+  // by an admin, ...): re-read it from the server once per page load.
   useEffect(() => {
-    if (authRef.current && authRef.current.user.fplVerified === undefined) {
+    if (authRef.current) {
       refreshUser().catch(() => {});
     }
   }, [refreshUser]);

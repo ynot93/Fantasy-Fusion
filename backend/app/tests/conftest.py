@@ -11,14 +11,14 @@ from app.db.database import Base
 from app.api.deps import get_db
 from app.api.deps_fpl import get_fpl_adapter
 from app.services.fpl_adapter import FPLAdapter
-from app.core.rate_limit import login_rate_limiter, fpl_verify_rate_limiter, password_reset_rate_limiter
+from app.core.rate_limit import ALL_LIMITERS
+from app.core.config import settings
+from app.db.payments.crud import adjust_wallet_balance
 from app.db.payments.service import PaymentsService
 from app.db.payments.providers.fake import FakeProvider
 from app.core.security import create_access_token, get_password_hash
 
 import app.db.auth.models as auth_models
-import app.db.payments.models as pay_models
-import app.db.leagues.models as league_models
 
 from app.db.admin.enums import Role
 
@@ -37,11 +37,11 @@ app.dependency_overrides[get_db] = get_test_db
 
 
 # override payments service to use fakes
+# One shared fake so a test can change how "M-Pesa" behaves (see fake_provider fixture)
+_fake_mpesa = FakeProvider("MPESA")
+
 def _svc():
-    return PaymentsService({
-        "MPESA": FakeProvider("MPESA"),
-        "STRIPE": FakeProvider("STRIPE")
-    })
+    return PaymentsService({"MPESA": _fake_mpesa})
 from app.api.routes.payments import get_payments_service
 app.dependency_overrides[get_payments_service] = _svc
 
@@ -65,12 +65,28 @@ async def prepare_database():
 @pytest.fixture(autouse=True)
 def reset_rate_limiters():
     """The limiters are module-level singletons; don't let tests bleed into each other."""
-    limiters = (login_rate_limiter, fpl_verify_rate_limiter, password_reset_rate_limiter)
-    for limiter in limiters:
+    for limiter in ALL_LIMITERS:
         limiter.reset()
     yield
-    for limiter in limiters:
+    for limiter in ALL_LIMITERS:
         limiter.reset()
+
+
+TEST_CALLBACK_SECRET = "test-callback-secret-0123456789"
+
+
+@pytest.fixture(autouse=True)
+def mpesa_callback_secret(monkeypatch):
+    monkeypatch.setattr(settings, "MPESA_CALLBACK_SECRET", TEST_CALLBACK_SECRET)
+    return TEST_CALLBACK_SECRET
+
+
+@pytest.fixture(autouse=True)
+def fake_provider():
+    """The fake M-Pesa every request in a test talks to, reset to its defaults."""
+    _fake_mpesa.deposit_status = "succeeded"
+    _fake_mpesa.fail_payout = False
+    return _fake_mpesa
 
 
 @pytest_asyncio.fixture
@@ -88,13 +104,25 @@ async def client():
 def mock_fpl_adapter():
     """Mock the FPL Adapter to control external API responses."""
     mock = MagicMock(spec=FPLAdapter)
-    mock.bootstrap_static = AsyncMock(return_value={"teams": [{"name": "Arsenal"}]})
+    mock.bootstrap_static = AsyncMock(return_value={"teams": [{"name": "Arsenal"}], "events": make_events()})
     mock.get_entry = AsyncMock(return_value={"entry": {"name": "Public User"}})
     mock.get_entry_picks = AsyncMock(return_value={"picks": [1, 2, 3]})
+    mock.get_entry_history = AsyncMock(return_value={"current": []})
     return mock
 
 
-@pytest.fixture
+def make_events(locked_through: int = 0, final_through: int = 0, total: int = 38):
+    """A season calendar: gameweeks up to `locked_through` have passed their
+    deadline, and those up to `final_through` have final points."""
+    events = []
+    for gw in range(1, total + 1):
+        deadline = "2020-01-01T10:00:00Z" if gw <= locked_through else "2099-01-01T10:00:00Z"
+        final = gw <= final_through
+        events.append({"id": gw, "deadline_time": deadline, "finished": final, "data_checked": final})
+    return events
+
+
+@pytest.fixture(autouse=True)
 def override_get_adapter(mock_fpl_adapter):
     """Override the FastAPI adapter dependency."""
     app.dependency_overrides[get_fpl_adapter] = lambda: mock_fpl_adapter
@@ -120,6 +148,8 @@ async def _signup_linked_verified(client, db_session, email, manager_id, role=Ro
     ).scalars().one()
     user.fpl_manager_id = manager_id
     user.fpl_verified = True
+    user.email_verified = True
+    user.phone_number = f"2547{manager_id:08d}"
     user.role = role
     await db_session.commit()
     # Fresh token so the role claim matches
@@ -132,8 +162,20 @@ async def admin_headers(client, db_session, override_get_adapter):
     return await _signup_linked_verified(client, db_session, "adminuser@example.com", 900001, role=Role.admin)
 
 @pytest_asyncio.fixture
+async def super_admin_headers(client, db_session, override_get_adapter):
+    return await _signup_linked_verified(client, db_session, "superadmin@example.com", 900003, role=Role.super_admin)
+
+@pytest_asyncio.fixture
 async def auth_headers(client, db_session, override_get_adapter):
     return await _signup_linked_verified(client, db_session, "nouser@example.com", 900002)
+
+@pytest_asyncio.fixture
+async def fund(db_session):
+    """await fund(user_id, cents) puts money in a wallet without going through a provider."""
+    async def _fund(user_id: int, cents: int):
+        await adjust_wallet_balance(db_session, user_id, cents)
+        await db_session.commit()
+    return _fund
 
 @pytest_asyncio.fixture
 async def make_user(db_session):
@@ -150,6 +192,8 @@ async def make_user(db_session):
             hashed_password=get_password_hash("correct-horse-1"),
             fpl_manager_id=800000 + n if linked else None,
             fpl_verified=linked and verified,
+            email_verified=True,
+            phone_number=f"2541{n:08d}",
             role=Role.user,
             status=auth_models.UserStatus.active,
         )
@@ -167,5 +211,4 @@ async def create_league(client, auth_headers):
     payload = {"name": "Test League"}
     response = await client.post("/leagues/", json=payload, headers=auth_headers)
     assert response.status_code == 201, response.text
-    print(response.json())
     return response.json()

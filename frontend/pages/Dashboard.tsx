@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 // FIX: Import `Variants` from `framer-motion` to correctly type animation variants.
 import { motion, AnimatePresence, Variants } from 'framer-motion';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
-import { League, UserProfile, FplSummary } from '../types';
+import { League, FplSummary, LEAGUE_STATUS_LABELS, LEAGUE_STATUS_COLORS } from '../types';
 import { fantasyApi } from '../services/fantasyApi';
 import LeagueCard from '../components/LeagueCard';
 import Modal from '../components/Modal';
@@ -44,7 +44,6 @@ const cardVariants: Variants = {
 const UserDashboardView: React.FC = () => {
     const { user } = useAuth();
     const [myLeagues, setMyLeagues] = useState<League[]>([]);
-    const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
     const [fplSummary, setFplSummary] = useState<FplSummary | null>(null);
     const [walletBalance, setWalletBalance] = useState(0);
     const [potentialWinnings, setPotentialWinnings] = useState(0);
@@ -53,20 +52,21 @@ const UserDashboardView: React.FC = () => {
     useEffect(() => {
         const fetchData = async () => {
             setIsLoading(true);
-            const [leagues, profile, summary, wallet] = await Promise.all([
+            const [leagues, summary, wallet] = await Promise.all([
                 fantasyApi.getMyLeagues(),
-                fantasyApi.getUserProfile(),
                 // FPL being briefly unreachable shouldn't block the whole dashboard
                 user?.fplManagerId ? fantasyApi.getFplSummary(user.fplManagerId).catch(() => null) : Promise.resolve(null),
                 fantasyApi.getWalletDetails(),
             ]);
 
             setMyLeagues(leagues);
-            setUserProfile(profile);
             setFplSummary(summary);
             setWalletBalance(wallet.currentBalance);
 
-            const totalWinnings = leagues.reduce((sum, league) => sum + league.prizePool, 0);
+            // Prize pools of leagues still in play - what is there to be won, not a forecast
+            const totalWinnings = leagues
+                .filter(league => league.status === 'open' || league.status === 'ongoing')
+                .reduce((sum, league) => sum + league.prizePool, 0);
             setPotentialWinnings(totalWinnings);
 
             setIsLoading(false);
@@ -74,21 +74,7 @@ const UserDashboardView: React.FC = () => {
         fetchData();
     }, [user]);
 
-    const getLeagueStatus = (id: string) => {
-        const statuses = ['Ongoing', 'Finished', 'Payout Pending'];
-        const index = id.charCodeAt(id.length-1) % statuses.length;
-        return statuses[index];
-    }
-    const getStatusColor = (status: string) => {
-        switch(status) {
-            case 'Ongoing': return 'bg-green-500/20 text-green-400';
-            case 'Finished': return 'bg-blue-500/20 text-blue-400';
-            case 'Payout Pending': return 'bg-yellow-500/20 text-yellow-400';
-            default: return 'bg-slate-500/20 text-slate-400';
-        }
-    }
-
-    if (isLoading || !userProfile) {
+    if (isLoading) {
         return <div className="text-center p-10">Loading dashboard...</div>;
     }
 
@@ -157,7 +143,7 @@ const UserDashboardView: React.FC = () => {
                         </div>
                     </div>
                     <div className="border-t border-brand-border/50 pt-4 space-y-2">
-                        <p className="text-xl font-bold text-white">{userProfile.teamName}</p>
+                        <p className="text-xl font-bold text-white">{fplSummary.teamName}</p>
                         <div className="text-sm text-slate-300 flex justify-between">
                             <span>Overall Points:</span>
                             <span className="font-semibold text-white">{fplSummary.overallPoints.toLocaleString()}</span>
@@ -223,11 +209,11 @@ const UserDashboardView: React.FC = () => {
                                     </div>
                                     <div className="text-right sm:text-left">
                                         <p className="text-sm text-slate-400">Members</p>
-                                        <p className="font-semibold text-white">{league.members.length}{league.maxMembers !== null ? `/${league.maxMembers}` : ''}</p>
+                                        <p className="font-semibold text-white">{league.memberCount}{league.maxMembers !== null ? `/${league.maxMembers}` : ''}</p>
                                     </div>
                                     <div className="text-right">
-                                        <span className={`px-2 py-1 rounded-full text-xs font-semibold ${getStatusColor(getLeagueStatus(league.id))}`}>
-                                            {getLeagueStatus(league.id)}
+                                        <span className={`px-2 py-1 rounded-full text-xs font-semibold ${LEAGUE_STATUS_COLORS[league.status]}`}>
+                                            {LEAGUE_STATUS_LABELS[league.status]}
                                         </span>
                                     </div>
                                 </div>

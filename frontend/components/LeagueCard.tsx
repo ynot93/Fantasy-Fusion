@@ -16,7 +16,7 @@ const cardVariants = {
 };
 
 const LeagueCard: React.FC<LeagueCardProps> = ({ league, onJoin, isJoined }) => {
-  const members = league.members.length;
+  const members = league.memberCount;
   const maxMembers = league.maxMembers;
   const isFull = maxMembers !== null && members >= maxMembers;
   const fillPercent = maxMembers !== null ? (members / maxMembers) * 100 : 0;

@@ -2,7 +2,7 @@
 
 A Premier League fantasy football app where users form or join leagues, contribute to prize pools, and compete for cash prizes based on real Fantasy Premier League (FPL) performance.
 
-The repo is a FastAPI backend and a React frontend, wired together: the frontend is a real client of the backend API, with local email/password accounts linked to users' real FPL teams, and real wallet/payments and league data. Some admin-panel features still run on mock data because the backend doesn't have a real endpoint for them yet — see [Known gaps](#known-gaps) for exactly which ones and why.
+The repo is a FastAPI backend and a React frontend, wired together: the frontend is a real client of the backend API, with local email/password accounts linked to users' real FPL teams, and real wallet/payments and league data. Every page reads and writes through the real API — there is no mock data. M-Pesa is the only payment provider and the wallet is KES-only. See [What's left before launch](#whats-left-before-launch) for what still stands between this and real money.
 
 ## Table of contents
 
@@ -11,12 +11,16 @@ The repo is a FastAPI backend and a React frontend, wired together: the frontend
 - [Prerequisites](#prerequisites)
 - [Setup](#setup)
 - [Running the app](#running-the-app)
+- [Docker](#docker)
 - [Running tests](#running-tests)
 - [Environment variables](#environment-variables)
 - [Authentication model](#authentication-model)
 - [API reference](#api-reference)
 - [Database & migrations](#database--migrations)
-- [Known gaps](#known-gaps)
+- [How money moves](#how-money-moves)
+- [League lifecycle](#league-lifecycle)
+- [Security model](#security-model)
+- [What's left before launch](#whats-left-before-launch)
 
 ## Tech stack
 
@@ -27,11 +31,12 @@ The repo is a FastAPI backend and a React frontend, wired together: the frontend
 | Framework | FastAPI 0.116 |
 | ORM | SQLAlchemy 2.0 (async, via `asyncpg`) |
 | Migrations | Alembic |
-| Database | PostgreSQL (SQLite in-memory for tests, via `aiosqlite`) |
-| Auth | JWT (`python-jose`) + local email/password (bcrypt via `passlib`); FPL teams linked by manager ID |
-| FPL data | `fpl` package + direct `aiohttp` calls to `fantasy.premierleague.com` |
-| Payments | Provider-abstracted (`PaymentProvider` protocol); M-Pesa (Daraja) and Stripe implemented, Pesapal removed |
-| Testing | `pytest`, `pytest-asyncio`, `pytest-cov`, `httpx` test client |
+| Database | PostgreSQL (SQLite in-memory for most tests, via `aiosqlite`) |
+| Auth | JWT (`python-jose`) + local email/password (`bcrypt`); FPL teams linked by manager ID |
+| FPL data | Direct `aiohttp` calls to FPL's public API (`app/services/fpl_adapter.py`) |
+| Payments | M-Pesa (Daraja) only, behind a `PaymentProvider` protocol. Stripe and Pesapal were removed. |
+| Background work | One asyncio loop in the API process (`app/services/scheduler.py`) |
+| Testing / lint | `pytest`, `pytest-asyncio`, `httpx` test client, `ruff` |
 
 **Frontend**
 | | |
@@ -39,11 +44,13 @@ The repo is a FastAPI backend and a React frontend, wired together: the frontend
 | Language | TypeScript |
 | Framework | React 19 |
 | Build tool | Vite 6 |
-| Routing | `react-router-dom` v7 (hash-based routing) |
+| Routing | `react-router-dom` v7 — **hash-based** (`/#/wallet`), so it runs on any static host |
 | Animation | `framer-motion` |
-| Styling | Tailwind CSS (via CDN script — not a build-time integration, see Known gaps) |
-| State | React Context (`AuthContext`) + local component state — no Redux/React Query |
-| HTTP | Native `fetch`, wrapped in `services/http.ts` |
+| Styling | Tailwind CSS 3, compiled at build time (`tailwind.config.js`) |
+| State | React Context (`AuthContext`) + local component state |
+| HTTP | Native `fetch`, wrapped in `services/http.ts` (adds the token, renews it on 401) |
+
+The built page loads no third-party scripts, styles or images.
 
 ## Folder structure
 
@@ -52,68 +59,70 @@ Fantasy-Fusion/
 ├── backend/
 │   ├── app/
 │   │   ├── api/
-│   │   │   ├── deps.py              # get_db, get_current_user, get_current_linked/verified_fpl_user
+│   │   │   ├── deps.py              # get_db, get_current_user (+ linked / verified / email-verified variants)
 │   │   │   ├── deps_fpl.py          # FPLAdapter singleton accessor
 │   │   │   └── routes/
-│   │   │       ├── auth.py          # /auth/signup, /auth/login, /auth/me
-│   │   │       ├── leagues.py       # /leagues/*
-│   │   │       ├── payments.py      # /payments/*
-│   │   │       ├── mpesa.py         # /mpesa/* (webhooks)
-│   │   │       ├── stripe.py        # /stripe/*
+│   │   │       ├── auth.py          # signup, login, refresh, password reset, email verification, profile
+│   │   │       ├── leagues.py       # /leagues/* (create and join charge the entry fee)
+│   │   │       ├── payments.py      # /payments/* (wallet, deposit, withdraw)
+│   │   │       ├── mpesa.py         # /mpesa/* callbacks from Safaricom
 │   │   │       ├── fpl.py           # /fpl/*
-│   │   │       └── admin/           # /admin/users, /admin/leagues, /admin/transactions,
-│   │   │                            # /admin/content, /admin/settings, /admin/system
+│   │   │       └── admin/           # users, leagues, transactions, content, settings, system
 │   │   ├── core/
-│   │   │   ├── config.py            # Settings (pydantic-settings, reads .env)
-│   │   │   ├── security.py          # JWT + password hashing helpers
+│   │   │   ├── config.py            # Settings (pydantic-settings, reads .env); refuses weak config outside dev
+│   │   │   ├── security.py          # Password hashing; access / refresh / reset / verification tokens
 │   │   │   ├── rbac.py              # require_role() dependency factory
-│   │   │   └── rate_limit.py        # FixedWindowRateLimiter (login + FPL verify)
+│   │   │   └── rate_limit.py        # In-process rate limiters + client_ip()
 │   │   ├── db/
 │   │   │   ├── auth/                # User model/schemas/crud
-│   │   │   ├── leagues/             # League model/schemas/crud
-│   │   │   ├── payments/            # Wallet, Transaction, LeaguePot, provider abstraction
-│   │   │   │   └── providers/       # mpesa_provider.py, stripe_provider.py, fake.py
-│   │   │   ├── admin/               # Shared enums + admin-only models/schemas
+│   │   │   ├── leagues/             # League, LeagueStanding
+│   │   │   ├── payments/            # Wallet, Transaction, LeaguePot, PaymentsService
+│   │   │   │   └── providers/       # mpesa_provider.py, fake.py (tests)
+│   │   │   ├── admin/               # Enums, admin models/schemas, audit.py (record_audit)
 │   │   │   └── database.py          # Async engine/session setup
 │   │   ├── services/
-│   │   │   └── fpl_adapter.py       # Wraps the `fpl` package + raw FPL REST calls
-│   │   ├── tests/                   # pytest suite (in-memory SQLite, FakeProvider)
-│   │   └── main.py                  # App assembly, CORS, router registration, lifespan
+│   │   │   ├── fpl_adapter.py       # FPL public API client + TTL cache
+│   │   │   ├── league_engine.py     # Gameweek calendar, scoring, lifecycle, prize split, payout
+│   │   │   ├── scheduler.py         # Background loop: league lifecycle + deposit reconciliation
+│   │   │   └── email.py             # SMTP sender (logs instead when SMTP_HOST is unset)
+│   │   ├── tests/                   # pytest suite
+│   │   └── main.py                  # App assembly, middleware, router registration, lifespan
 │   ├── migrations/                  # Alembic migration scripts
-│   ├── alembic.ini
-│   ├── requirements.txt
-│   ├── .env.example                 # Documents every required env var
+│   ├── Dockerfile
+│   ├── requirements.txt             # runtime
+│   ├── requirements-dev.txt         # runtime + tests + ruff
+│   ├── pyproject.toml               # ruff + pytest config
+│   ├── .env.example                 # Documents every setting
 │   └── .env                         # Not committed — copy from .env.example
 ├── frontend/
-│   ├── pages/                       # One file per route (Dashboard, Wallet, MyLeagues, …)
-│   │   └── admin/                   # Admin-panel pages
-│   ├── components/                  # Shared UI (Header, Layout, LeagueCard, ProtectedRoute, …)
-│   │   ├── admin/                   # Admin-only components
-│   │   └── profile/                 # Profile page sub-sections
-│   ├── context/
-│   │   └── AuthContext.tsx          # Auth state, token storage, login/logout
+│   ├── pages/                       # One file per route; pages/admin/ for the admin panel
+│   ├── components/                  # Shared UI (Header, Layout, LeagueCard, Modal, ProtectedRoute, …)
+│   ├── context/AuthContext.tsx      # Auth state, token storage, login/logout, session refresh
 │   ├── services/
 │   │   ├── fantasyApi.ts            # The single API surface every page calls through
-│   │   ├── http.ts                  # apiFetch() — fetch wrapper, auth header, error typing
+│   │   ├── http.ts                  # apiFetch() — auth header, refresh-on-401, error typing
 │   │   └── money.ts                 # centsToKsh / kshToCents converters
-│   ├── types.ts                     # All shared TypeScript types/interfaces
+│   ├── types.ts                     # All shared TypeScript types
 │   ├── App.tsx                      # Route definitions
-│   ├── index.tsx                    # Entry point (wraps App in AuthProvider + HashRouter)
-│   ├── vite.config.ts
-│   ├── vite-env.d.ts                # import.meta.env typing
-│   ├── .env.local                   # Not committed — copy from .env.example
-│   └── .env.example
+│   ├── index.tsx / index.css        # Entry point; Tailwind entry
+│   ├── tailwind.config.js, postcss.config.js, vite.config.ts
+│   ├── Dockerfile, nginx.conf       # Static build served by nginx with a strict CSP
+│   └── .env.example                 # VITE_API_BASE_URL
+├── docs/DATABASE.md                 # Schema and migration guide
+├── docker-compose.yml               # Local stack: Postgres + API + frontend
+├── .github/workflows/ci.yml         # Lint, migrations from empty, tests, frontend build
 ├── CLAUDE.md                        # Architecture guidance for AI-assisted development
-├── ROADMAP.md                       # Production-readiness audit and phased roadmap
+├── ROADMAP.md                       # What is done and what is left before launch
 └── README.md                        # This file
 ```
 
 ## Prerequisites
 
-- **Python 3.11** (the backend's committed `venv` was built against 3.11; other 3.11.x versions should work)
-- **Node.js** (any version supporting Vite 6 / React 19 — 20.x LTS or newer recommended)
-- **PostgreSQL** — a running instance reachable from the backend (local, Docker, or a managed instance). SQLite is only used for the automated test suite.
-- A **Fantasy Premier League team** to link after signing up (only its public manager ID is needed — never the FPL password). To test verification end-to-end you also need a free FPL classic league to use as the verification league (see below).
+- **Python 3.11**
+- **Node.js** 20 LTS or newer
+- **PostgreSQL** — a running instance reachable from the backend. SQLite is only used by the automated tests.
+- A **Fantasy Premier League team** to link after signing up (only its public manager ID is needed — never the FPL password). To test verification end-to-end you also need a free FPL classic league to use as the verification league (see [Authentication model](#authentication-model)).
+- For real deposits/withdrawals: **Safaricom Daraja** credentials and a public URL for callbacks (see [How money moves](#how-money-moves)).
 
 ## Setup
 
@@ -130,12 +139,11 @@ cd Fantasy-Fusion
 cd backend
 python3 -m venv venv
 source venv/bin/activate        # Windows: venv\Scripts\activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 cp .env.example .env
-# edit .env — at minimum set DATABASE_URL, SYNC_DATABASE_URL, JWT_SECRET_KEY, ALGORITHM,
-# ACCESS_TOKEN_EXPIRE_MINUTES, REFRESH_TOKEN_EXPIRE_DAYS, FPL_API_BASE_URL.
-# MPESA/STRIPE/FPL-service-account fields are required by Settings but only matter
-# functionally if you exercise those specific flows — placeholder strings are fine otherwise.
+# edit .env — set DATABASE_URL, SYNC_DATABASE_URL and JWT_SECRET_KEY.
+# The M-Pesa fields are required to boot but only matter if you deposit or
+# withdraw — placeholder strings are fine otherwise.
 alembic upgrade head             # creates all tables in your Postgres database
 ```
 
@@ -162,182 +170,222 @@ cd frontend
 npm run dev
 ```
 
-Open **http://localhost:3000**, click **Log In**, and enter real FPL credentials — your account is created automatically on first successful login. Interactive API docs (Swagger UI) are at **http://127.0.0.1:8000/docs**.
+Open **http://localhost:3000** and sign up with an email and password. Interactive API docs (Swagger UI) are at **http://127.0.0.1:8000/docs** (disabled when `ENVIRONMENT=production`).
 
-**⚠️ Caution on Wallet/deposit flows**: if `MPESA_*` in `.env` are real (non-placeholder) credentials, clicking **Add Funds** will trigger an actual M-Pesa STK push. Confirm your credentials point at a sandbox before testing deposits/withdrawals.
+In development `SMTP_HOST` is unset, so the **address-confirmation link and password-reset links are printed in the backend log** instead of emailed — copy them from there.
+
+**⚠️ Deposits and withdrawals call Safaricom for real.** With real Daraja credentials in `.env`, **Add Funds** sends an actual STK push and **Withdraw** an actual B2C payment. Keep `MPESA_ENV=sandbox` unless you mean it.
+
+## Docker
+
+```bash
+cp backend/.env.example backend/.env    # fill in JWT_SECRET_KEY and the M-Pesa values
+docker compose up --build
+```
+
+Brings up Postgres, the API on `:8000` (migrations run on start) and the built frontend on `:3000`. It is a local stack — the database password in `docker-compose.yml` is a local default — not a production deployment.
 
 ## Running tests
-
-Backend only — there is no frontend test runner configured yet (`npx tsc --noEmit` is the closest available check):
 
 ```bash
 cd backend
 pytest                                   # full suite
-pytest app/tests/test_league.py          # one file
-pytest app/tests/test_league.py::test_x  # one test
+pytest app/tests/test_payments.py        # one file
 pytest --cov=app                         # with coverage
+ruff check app                           # lint
 ```
 
-Tests never touch your real database or `.env` — `app/tests/conftest.py` overrides the DB dependency with an in-memory SQLite engine (fresh schema per test) and swaps in a `FakeProvider` for payments, so no real M-Pesa/Stripe calls happen during testing.
+Tests never touch your real database or call M-Pesa: `app/tests/conftest.py` overrides the DB dependency with an in-memory SQLite engine (fresh schema per test), swaps in `FakeProvider` for payments, and mocks the FPL adapter.
+
+SQLite can't exercise row locking, so the tests that prove money can't be double-spent under concurrency live in `app/tests/test_postgres_concurrency.py` and only run when given a disposable, migrated Postgres database:
+
+```bash
+TEST_POSTGRES_URL=postgresql+asyncpg://user@localhost:5432/scratch_db pytest app/tests/test_postgres_concurrency.py
+```
+
+CI (`.github/workflows/ci.yml`) runs everything, including those, against a Postgres service, and also builds the schema from an empty database and checks it matches the models.
 
 ```bash
 cd frontend
-npx tsc --noEmit                         # type-check (no bundling/emit)
+npx tsc --noEmit                         # type-check
+npm run build                            # production build
 ```
+
+There is no frontend test runner yet.
 
 ## Environment variables
 
-Every variable is documented inline in the committed example files — read these rather than this section going stale:
+Every setting is documented inline in the committed example files — read those rather than this section going stale:
 
-- `backend/.env.example` — database URLs, JWT settings, CORS origins, FPL service-account credentials, M-Pesa/Stripe provider credentials.
-- `frontend/.env.example` — `VITE_API_BASE_URL` (and the legacy unused `GEMINI_API_KEY`/`API_KEY` the Vite config still exposes as a holdover from the original AI Studio scaffold).
+- `backend/.env.example`
+- `frontend/.env.example` — `VITE_API_BASE_URL`
 
-Two settings worth calling out specifically:
-- **`CORS_ORIGINS`** (backend, optional, defaults to `["http://localhost:3000"]`) — must include whatever origin your frontend actually runs on, or every browser request will fail CORS before reaching the API.
-- **`VITE_API_BASE_URL`** (frontend, required) — if unset or wrong, every page will fail to load data with no explicit error beyond a failed network request in devtools.
+Settings that most often cause confusion:
+
+- **`ENVIRONMENT`** — `development` (default), `staging` or `production`. Outside development the API **refuses to start** unless `JWT_SECRET_KEY` is ≥ 32 characters, `MPESA_CALLBACK_SECRET` is set, `SMTP_HOST` is set, `ALLOWED_HOSTS` lists real hostnames and `SQL_ECHO` is off.
+- **`BACKEND_URL`** — the API's public URL. M-Pesa callback URLs are built from it, so for local M-Pesa testing it must be a tunnel (ngrok etc.).
+- **`MPESA_CALLBACK_SECRET`** — without it every M-Pesa callback is rejected and no deposit is ever credited.
+- **`CORS_ORIGINS`** — must include the origin the frontend runs on.
+- **`TRUSTED_PROXY_COUNT`** — set to the number of reverse proxies in front of the API, or rate limiting sees every user as the proxy's IP.
+- **`VITE_API_BASE_URL`** (frontend) — compiled into the bundle at build time.
 
 ## Authentication model
 
-Accounts are local: `POST /auth/signup` / `POST /auth/login` with `{email, password}` (bcrypt-hashed, 8–72 chars), issuing the backend's own JWT access + refresh tokens.
+Accounts are local: `POST /auth/signup` / `POST /auth/login` with `{email, password}` (bcrypt-hashed, 8–72 chars).
 
-**Password reset** (frontend: `/forgot-password` → emailed link → `/reset-password?token=…`): `POST /auth/password-reset/request` always returns the same 202 whether or not the email has an account, and emails a link to `FRONTEND_URL/reset-password?token=…`. The token is a JWT signed with a key derived from `JWT_SECRET_KEY` (so it can't be used as a bearer token, and a bearer token can't reset a password), expires after `PASSWORD_RESET_EXPIRE_MINUTES` (default 30), and embeds a fingerprint of the current password hash, so it's single-use and every older link dies once the password changes. Email goes out over SMTP (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_STARTTLS`); **with `SMTP_HOST` unset (local dev) the email, link included, is written to the backend log instead**. Never leave it unset in production.
+**Tokens.** Login returns a short-lived **access token** and a longer-lived **refresh token**. They are different types: only an access token authenticates API calls; a refresh token can only be exchanged at `POST /auth/refresh` for a new pair. The frontend does this automatically on a 401. Every token embeds the account's `token_version`; resetting the password, or an admin suspending or locking the account, bumps it and **all existing sessions stop working immediately**.
 
-> **Why not "log in with FPL"?** FPL moved its login to PingOne OIDC in 2026/27 and the old `users.premierleague.com` endpoint the `fpl` package used is gone. There is no supported way for a third-party server to log in to FPL (no password grant, redirect locked to FPL's own domain, bot-detection on the flow), and FPL's terms forbid letting anyone else access your account. Everything the app needs from FPL is public, so the backend never holds FPL credentials or sessions.
+**Suspended or locked accounts** cannot log in, refresh, or call anything.
+
+**Email confirmation.** Signup emails a link to `FRONTEND_URL/l/verify-email#token=…` (a real path, so the mobile apps can open it; in a browser the frontend turns it into `/#/verify-email?token=…`). Until it is used, the account works but **cannot deposit**. `POST /auth/verify-email/resend` sends another.
+
+**Password reset** (frontend: `/forgot-password` → emailed link `/l/reset-password#token=…` → `/#/reset-password?token=…`): `POST /auth/password-reset/request` always returns the same 202 whether or not the email has an account. The token is signed with a key derived from `JWT_SECRET_KEY` (so it can't be used as a bearer token), expires after `PASSWORD_RESET_EXPIRE_MINUTES`, and embeds a fingerprint of the current password hash, so it is single-use.
+
+> **Why not "log in with FPL"?** FPL moved its login to PingOne OIDC in 2026/27. There is no supported way for a third-party server to log in to FPL, and FPL's terms forbid letting anyone else access your account. Everything the app needs from FPL is public, so the backend never holds FPL credentials or sessions.
 
 After signing up, users onboard their FPL team in two steps (frontend: `/link-fpl`):
-1. **Link** — `POST /fpl/link` with a manager ID or a pasted Points-page URL (`…/entry/<id>/event/<gw>`). The backend checks the team exists via the public `/api/entry/{id}/` and stores `fpl_manager_id` (unique — one team per account). Linking a different team resets verification.
-2. **Verify ownership** — the user joins the **verification league** on FPL (a free classic league you create from your own FPL account; set `FPL_VERIFICATION_LEAGUE_ID` + `FPL_VERIFICATION_LEAGUE_CODE`), then `POST /fpl/verify` re-reads their public entry uncached and checks the league appears in `leagues.classic`. Only the account owner can add their team to a league, so this proves control. Users may leave the league afterwards (FPL caps private leagues at 30 per manager).
+1. **Link** — `POST /fpl/link` with a manager ID or a pasted Points-page URL. Manager IDs are public, so an unverified link is **not exclusive**: several accounts may claim the same team.
+2. **Verify ownership** — the user joins the **verification league** on FPL (a free classic league you create from your own FPL account; set `FPL_VERIFICATION_LEAGUE_ID` + `FPL_VERIFICATION_LEAGUE_CODE`), then `POST /fpl/verify` checks the league appears on their public entry. Verifying makes the link exclusive: everyone else's unverified claim on that team is removed, and nobody else can link it afterwards.
 
 What each stage unlocks:
-- **No team linked** — can browse, use the wallet; cannot join or create any league (403).
+- **No team linked** — can browse and use the wallet; cannot join or create any league (403).
 - **Linked, unverified** — can join/create **free** leagues.
-- **Verified** — can also join/create leagues with an `entry_fee_cents > 0` and call `/payments/leagues/contribute`.
+- **Verified** — can also join/create leagues with an entry fee.
 
-Consequences worth knowing:
-- A user's **role** (`user`/`admin`/`super_admin`) is never self-assignable — new accounts always start as `user`. To test admin pages, promote a user directly in the database:
-  ```sql
-  UPDATE users SET role = 'super_admin' WHERE email = 'you@example.com';
-  ```
-- Tokens are stored in `localStorage` on the frontend (not an httpOnly cookie) — a deliberate tradeoff given the backend issues bearer tokens rather than setting cookies; see `CLAUDE.md`/`ROADMAP.md` for the security tradeoff this implies.
-- A refresh token is issued but **not usable** — there's no `/auth/refresh` endpoint. A 401 anywhere just forces re-login.
+Roles (`user`/`admin`/`super_admin`) are never self-assignable. To get a first admin, promote a user in the database:
+```sql
+UPDATE users SET role = 'super_admin' WHERE email = 'you@example.com';
+```
+
+Tokens are kept in `localStorage` (the API issues bearer tokens, not cookies). That is only as safe as the page is free of injected script, which is why the frontend loads no third-party code and is served with a strict Content-Security-Policy.
+
+## How money moves
+
+All money is KES, stored as integer **cents**. The only provider is M-Pesa, and it moves whole shillings.
+
+**Deposit** (`POST /payments/wallet/deposit {amount_cents}`): requires a confirmed email and an M-Pesa number on the profile. The API records a `PENDING` transaction and sends an STK push to that number. Nothing is credited yet. When Safaricom calls back, the API checks the callback's secret, checks the amount matches, **asks Daraja itself to confirm the payment**, and only then credits the wallet — exactly once, however many times the callback arrives. If the callback never comes, the scheduler asks Daraja about pending deposits every 10 minutes and settles or (after 24h) expires them.
+
+**Withdrawal** (`POST /payments/wallet/withdraw {amount_cents}`): the money is **always sent to the phone number on the user's own profile**; a number in the request is ignored. The amount is taken from the wallet and committed *before* M-Pesa is called, so a crash can strand a held withdrawal but never pay one twice. Limits: `WITHDRAW_DAILY_LIMIT_CENTS` per rolling 24 hours, and anything above `WITHDRAW_APPROVAL_THRESHOLD_CENTS` is held as `AWAITING_APPROVAL` until an admin approves or rejects it. A failed withdrawal is refunded once.
+
+**Callbacks** are `POST /mpesa/stk-callback/{secret}`, `/mpesa/b2c/result/{secret}` and `/mpesa/b2c/timeout/{secret}`. The secret is `MPESA_CALLBACK_SECRET`; the API builds these URLs itself from `BACKEND_URL` and hands them to Daraja with each request. A wrong or missing secret gets a 404. `MPESA_CALLBACK_ALLOWED_IPS` can additionally restrict the source address.
+
+**Atomicity.** Nothing in `db/payments/crud.py` commits. Each operation in `PaymentsService` changes the balance and writes its ledger row in one transaction, under row locks, and commits once.
+
+## League lifecycle
+
+A league is scored over a range of FPL gameweeks (`start_event`…`end_event`; default: next gameweek to the end of the season).
+
+| Status | Meaning | How it gets there |
+|---|---|---|
+| `open` | Accepting members | Created |
+| `ongoing` | Locked; being scored | `start_event`'s FPL deadline passes (scheduler) |
+| `completed` | Final standings; ready to pay | `end_event` is finished and FPL has checked its bonus points (scheduler), or an admin ends it early |
+| `cancelled` | Never started; fees refunded | Fewer than 2 members at the deadline, or an admin cancels it while open |
+
+- **Joining charges the entry fee.** Creating or joining a league with a fee moves the fee from wallet to pot and adds the membership in one transaction — nobody is a member without paying. `HOUSE_CUT_BPS` (default 10%) of each fee goes to the platform.
+- **Standings** are each member's FPL points over the league's gameweeks, net of transfer hits, stored in `league_standings`. Ties share a rank.
+- **Payout** (`POST /admin/leagues/{id}/payouts`) takes no input: winners and amounts come from the stored standings and the league's `prize_scheme`. Tied members share the prizes for the places they occupy; unfilled places and rounding remainders go to the winner(s); the amounts always sum to the pot. A league pays out once.
+- **Cancellation** refunds every entry fee in full, including the platform's share.
+
+## Security model
+
+- **Authorization**: every money-moving route requires a login and acts only on the caller's own wallet. Payouts are admin-only and computed, not chosen. There is no route that pays an arbitrary user.
+- **Admin actions are audited**: every admin change writes an `audit_logs` row in the same transaction (`GET /admin/audit-logs`).
+- **Separation of duties**: adjusting a wallet balance is `super_admin`-only and never on your own account; admins can't act on other admins; an admin can't approve their own withdrawal.
+- **Privacy**: other members' email addresses are never returned. A private league is invisible (and its invite code hidden) to non-members.
+- **Rate limits** (in-process): login per IP+email and per IP, signup, password reset, verification emails, FPL verification, deposits and withdrawals.
+- **Hardening**: security headers on every response, optional Host allow-list, API docs off in production, SQL logging off by default.
+
+Known limits of the current design: rate limits and the FPL cache are per-process (run one API process, or move them to Redis before scaling out); there is no 2FA; KYC is not enforced (see below).
 
 ## API reference
 
-Base URL: `http://127.0.0.1:8000` (local). All endpoints below except `POST /auth/signup`, `POST /auth/login`, `GET /fpl/bootstrap`, and `GET /fpl/entry/{id}` require `Authorization: Bearer <token>`. Endpoints under `/admin/*` additionally require the caller's role to be `admin` or `super_admin` (a few are `super_admin`-only, noted below).
+Base URL: `http://127.0.0.1:8000` (local). The interactive docs at `/docs` are the complete, always-current reference; this is an overview. Everything requires `Authorization: Bearer <access token>` except the routes marked *public*.
 
 ### Auth
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/auth/signup` | `{email, password}` → 201 `{access_token, refresh_token, token_type, user}`. 409 if the email is taken. |
-| POST | `/auth/login` | `{email, password}` → same shape as signup. 401 on bad credentials. Rate-limited (5 attempts / 15 min / IP). |
-| GET | `/auth/me` | Current user (`id, email, username, fpl_manager_id, fpl_verified, role`). |
-| POST | `/auth/password-reset/request` | `{email}` → 202, same response for unknown emails. Emails a reset link. Rate-limited (5 / 15 min / IP). |
-| POST | `/auth/password-reset/confirm` | `{token, password}` → 200. 400 if the token is invalid, expired, or already used. |
+| POST | `/auth/signup` | *public*. `{email, password}` → tokens + user. Sends a confirmation email. |
+| POST | `/auth/login` | *public*. `{email, password}` → tokens + user. |
+| POST | `/auth/refresh` | *public*. `{refresh_token}` → new tokens. |
+| POST | `/auth/password-reset/request` | *public*. `{email}` → always 202. |
+| POST | `/auth/password-reset/confirm` | *public*. `{token, password}`. Ends all sessions. |
+| POST | `/auth/verify-email` | *public*. `{token}` from the emailed link. |
+| POST | `/auth/verify-email/resend` | Sends a new confirmation link. |
+| GET | `/auth/me` | Current user. |
+| PATCH | `/auth/me` | `{phone_number}` — `2547XXXXXXXX` or `2541XXXXXXXX`. |
 
 ### Leagues
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/leagues/` | List leagues. Query params: `is_private`, `limit`, `offset`. |
-| POST | `/leagues/` | Create a league. Body: `{name, is_private, max_members, entry_fee_cents}`. Needs a linked team; a verified one if `entry_fee_cents > 0`. |
-| GET | `/leagues/mine` | Leagues the current user is a member of. |
-| POST | `/leagues/join` | `{code}` → joins by invite code. 400 if full, 404 if code unknown, 403 if no linked team (or unverified for a paid league). |
-| GET | `/leagues/{league_id}` | League detail, members enriched with live FPL name/team/points. |
+| GET | `/leagues/` | Public leagues plus private ones you belong to. `?is_private=`, `limit`, `offset`. |
+| POST | `/leagues/` | `{name, is_private?, max_members?, entry_fee_cents?, start_event?, end_event?}`. Charges the creator the entry fee. |
+| GET | `/leagues/mine` | Leagues you are a member of. |
+| POST | `/leagues/join` | `{code}`. Charges the entry fee. Rejected once the league has started or is full. |
+| GET | `/leagues/{id}` | League with its leaderboard. 404 for a private league you are not in. |
 
 ### Payments
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/payments/wallet` | Current user's wallet balance (auto-created on first access). |
-| GET | `/payments/transactions` | Current user's transaction history. Query params: `limit`, `offset`. |
-| POST | `/payments/wallet/deposit` | `{amount_cents, currency, provider: "MPESA"\|"STRIPE", idempotency_key?}`. |
-| POST | `/payments/wallet/withdraw` | `{amount_cents, destination, provider, idempotency_key?}`. |
-| POST | `/payments/leagues/contribute` | `{league_id, amount_cents}` — pay a league's entry fee into its pot. Requires a verified FPL team. |
-| POST | `/payments/leagues/payout` | `{league_id, winner_user_id}` — pays the full pot to the winner. |
-
-### M-Pesa / Stripe webhooks
-*(server-to-server; not called by the frontend)*
-| Method | Path | Notes |
-|---|---|---|
-| POST | `/mpesa/stk-callback` | Deposit completion callback. |
-| POST | `/mpesa/b2c/result` | Withdrawal (B2C) result callback. |
-| POST | `/mpesa/b2c/timeout` | Withdrawal timeout callback. |
-| GET | `/stripe/create-payment-intent` | **Not wired into the wallet ledger** — see Known gaps. |
-| POST | `/stripe/onboard-user` | Stripe Connect onboarding. |
-| POST | `/stripe/withdraw` | **Unauthenticated** — see Known gaps. |
-| POST | `/stripe/webhook` | Signature-verified, but handlers are stubs (`print()` only). |
+| GET | `/payments/wallet` | Your balance. |
+| GET | `/payments/transactions` | Your transaction history. `limit`, `offset`. |
+| GET | `/payments/transactions/{id}` | One of your transactions (404 for anyone else's). Poll it to follow a deposit. |
+| POST | `/payments/wallet/deposit` | `{amount_cents, idempotency_key?}` → STK push to your number. |
+| POST | `/payments/wallet/withdraw` | `{amount_cents, idempotency_key?}` → B2C to your number. |
 
 ### FPL data
-| Method | Path | Auth | Notes |
-|---|---|---|---|
-| GET | `/fpl/bootstrap` | None | All static FPL data (players, teams, gameweeks). Cached ~5 min. |
-| GET | `/fpl/entry/{entry_id}` | None | Any manager's public profile summary. Cached ~1 hr. |
-| POST | `/fpl/link` | User | `{team}` (manager ID or Points URL) → `{user, team: {manager_id, team_name, manager_name, overall_points}}`. 422 unparseable, 404 no such team, 409 linked to another account. |
-| GET | `/fpl/verification` | User | `{linked, verified, league_code}`. |
-| POST | `/fpl/verify` | Linked user | Checks the team has joined the verification league. 400 if not yet, 503 if unconfigured. Rate-limited (10 / 15 min / user). |
-| GET | `/fpl/my-picks/{event_id}` | Linked user | Current user's squad/captain for a given gameweek (public FPL data). |
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/fpl/bootstrap` | *public*. Cached FPL static data. |
+| GET | `/fpl/entry/{id}` | Public profile of any FPL manager. |
+| POST | `/fpl/link` | `{team}` — manager ID or Points-page URL. |
+| GET | `/fpl/verification` | Link/verify status and the verification league's join code. |
+| POST | `/fpl/verify` | Checks your team has joined the verification league. |
+| GET | `/fpl/my-picks/{event_id}` | Your squad for a gameweek. |
 
-### Admin — Users
-| Method | Path | Role | Notes |
-|---|---|---|---|
-| GET | `/admin/users` | admin+ | List/filter users (`q`, `role`, `status`). |
-| GET | `/admin/users/{id}` | admin+ | User detail. |
-| PATCH | `/admin/users/{id}` | admin+ | Update `email`/`status`/`is_locked`. |
-| PATCH | `/admin/users/{id}/role` | **super_admin** | Change role. |
-| PATCH | `/admin/users/{id}/balance` | admin+ | Adjust wallet balance; records an `ADJUSTMENT` transaction. |
-| PATCH | `/admin/users/{id}/suspend` | admin+ | Suspend/reactivate. |
+### Content
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/content/{slug}` | *public*. A page of text written in the admin CMS. |
 
-### Admin — Leagues
-| Method | Path | Role | Notes |
-|---|---|---|---|
-| GET | `/admin/leagues` | admin+ | List all leagues with creator + prize pool + participant count. |
-| POST | `/admin/leagues` | admin+ | Admin-created league. |
-| GET | `/admin/leagues/{id}` | admin+ | Detail, including FPL-enriched members. |
-| PATCH | `/admin/leagues/{id}` | admin+ | Update league fields. |
-| POST | `/admin/leagues/{id}/close` | admin+ | Marks `completed`. |
-| POST | `/admin/leagues/{id}/payouts` | admin+ | `{winner_user_id}` → pays out the pot. |
-| POST | `/admin/leagues/{id}/recalculate` | admin+ | **Stub** — returns `{"ok": true}`, no real computation. |
+### Admin (role `admin` or `super_admin`)
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/admin/users` | `q`, `role`, `status`, `limit`, `offset`. |
+| GET / PATCH | `/admin/users/{id}` | Detail (with balance); update `email`, `status`, `is_locked`. |
+| PATCH | `/admin/users/{id}/suspend?suspend=` | Suspend or reinstate; ends the user's sessions. |
+| PATCH | `/admin/users/{id}/role` | **super_admin**. |
+| PATCH | `/admin/users/{id}/balance` | **super_admin**. `{delta_cents, reason}`. Not on your own account. |
+| GET / POST | `/admin/leagues` | List; create an official league. |
+| GET / PATCH | `/admin/leagues/{id}` | Detail with leaderboard; rename, or change fee/prize split before anyone has joined. |
+| POST | `/admin/leagues/{id}/recalculate` | Re-score from FPL now. |
+| POST | `/admin/leagues/{id}/close` | Cancel-and-refund an open league, or complete one in progress. |
+| POST | `/admin/leagues/{id}/payouts` | Pay the winners. No body. |
+| GET | `/admin/transactions` | All transactions. `status`, `type`, `user_id`, `limit`, `offset`. |
+| GET | `/admin/transactions/summary` | Platform totals, for reconciliation. |
+| POST | `/admin/transactions/withdrawals/{id}/approve` | Release a held withdrawal. |
+| POST | `/admin/transactions/withdrawals/{id}/reject` | `{reason}`. Refunds the user. |
+| GET / POST | `/admin/content` | List / create CMS pages. |
+| PATCH / DELETE | `/admin/content/{id}` | Edit / delete. |
+| GET / PATCH | `/admin/settings` | Key/value settings (PATCH is **super_admin**). |
+| GET | `/admin/health` | Database, FPL feed and scheduler checks. |
+| GET | `/admin/audit-logs` | Admin action log. `action`, `actor_user_id`, `limit`, `offset`. |
+| GET | `/admin/dashboard/stats` | Headline counts. |
 
-### Admin — other
-| Method | Path | Role | Notes |
-|---|---|---|---|
-| GET/POST/PATCH/DELETE | `/admin/content*` | admin+ | **Stub** — not backed by a real content model yet. |
-| GET/PATCH | `/admin/settings` | admin+ / **super_admin** (write) | Generic key-value settings store. |
-| GET | `/admin/transactions` | admin+ | **Stub** — always returns `[]`. |
-| POST | `/admin/transactions/withdrawals/{id}/approve` | admin+ | **Stub**. |
-| GET | `/admin/health` | admin+ | Basic health check. |
-| GET | `/admin/audit-logs` | admin+ | **Stub** — always returns `[]`. |
+`GET /healthz` (*public*) is a liveness probe for the hosting platform.
 
-The live, always-accurate version of this table is the running server's Swagger UI at `/docs` or its raw schema at `/openapi.json`.
+`GET /app/config` (*public*) tells the mobile apps the oldest version still allowed to run and where the newest Android APK is (`APP_MIN_VERSION_IOS`, `APP_MIN_VERSION_ANDROID`, `APP_LATEST_VERSION_ANDROID`, `APP_ANDROID_APK_URL`; unset means no restriction).
 
 ## Database & migrations
 
-For the full local setup (where Postgres runs, how to connect with psql or a GUI, the schema, backups, and troubleshooting), see **[docs/DATABASE.md](docs/DATABASE.md)**.
+See [docs/DATABASE.md](docs/DATABASE.md). In short: the schema only ever changes through Alembic (`alembic revision --autogenerate`, read the file, `alembic upgrade head`, `alembic check`). `alembic upgrade head` on an empty database builds the whole schema; CI proves that on every push.
 
-Postgres via SQLAlchemy async (`asyncpg` at runtime, `psycopg2` for Alembic). Migration history lives in `backend/migrations/versions/`, starting from a single **baseline** revision (`34626e6c8489`) that creates the whole schema, so `alembic upgrade head` builds a working database from empty.
+## What's left before launch
 
-> **Upgrading a database created before the baseline?** The old chain (`1f9c3b0e9ce9` … `edd0db22bd32`) was squashed because it couldn't build a database from scratch. A database that was at `edd0db22bd32` already matches the baseline: run `alembic stamp --purge 34626e6c8489` (don't `upgrade`, which would try to recreate existing tables), then `alembic check` should report no changes. For a database at any older revision, stamp it the same way, then run `alembic check`: any differences it lists are what that database is missing, and need a one-off migration (or, for a disposable dev DB, drop it and `alembic upgrade head` from empty).
+The code paths are in place and tested, but several things have **never been run against the real world**, and some are not code at all. See [ROADMAP.md](ROADMAP.md) for the full list. The short version:
 
- `migrations/env.py` imports all four domain model modules so `alembic revision --autogenerate` can see every table — if you add a new model module, add its import there too.
-
-```bash
-alembic upgrade head                              # apply all pending migrations
-alembic revision --autogenerate -m "description"  # generate a new migration from model changes
-alembic downgrade -1                              # roll back one revision
-```
-
-Always review an autogenerated migration before running it — check it only contains the change you intended (enum/type reflection quirks can sometimes produce unrelated noise).
-
-## Known gaps
-
-Deliberate, scoped decisions — not bugs waiting to be noticed:
-
-- **Admin dashboard stats, transactions list, CMS, analytics, fraud alerts, and system settings (API keys/branding/backups) still render mock data** on the frontend. Each needs real backend work of varying size:
-  - Dashboard stats and a real transactions list are straightforward additions.
-  - CMS needs purpose-built models (the existing generic content stub doesn't fit homepage/announcements/help-article shapes well).
-  - Live analytics (DAU/WAU/MAU, retention cohorts) need a login-event table that doesn't exist yet — there's no historical data to backfill, so this only becomes meaningful after weeks of real usage going forward.
-  - Fraud detection and automated backups are flagged as needing product/compliance and infra-ops input respectively before building more than a minimal, clearly-labeled MVP.
-- **Stripe is not fully wired.** `POST /stripe/withdraw` and `GET /stripe/create-payment-intent` bypass the wallet ledger entirely and the former has no auth check at all. The wallet deposit/withdraw UI only offers M-Pesa for this reason. Don't point real Stripe credentials at a shared/public environment until this is addressed.
-- **League payout authorization is not scoped to the league's creator/admin** — any authenticated user can currently trigger `POST /payments/leagues/payout` for any league. The admin-panel payout flow is a safer path (gated by `require_role`), but the underlying user-facing endpoint itself needs an ownership check before this is safe to expose publicly.
-- **Tailwind loads via a CDN `<script>` tag**, not a build-time integration — fine for development, not recommended for a production deploy (no purging, larger payload).
-- **No CI/CD, Docker, or deployment configuration** exists yet.
-
-See `ROADMAP.md` for the full production-readiness audit and phased plan this list is drawn from — it goes deeper into security hardening, compliance (KYC/responsible gambling/licensing), and infrastructure work beyond what's listed here.
+- **M-Pesa has not been exercised against Daraja**, sandbox or live. The provider is written to Daraja's documented API and tested against a fake; the first real STK push, callback and B2C payout still need doing.
+- **The league engine has not run through a real gameweek.** It is tested against a simulated FPL calendar.
+- **Legal and compliance**: paid-entry fantasy in Kenya needs licensing advice; the Terms, Privacy and Responsible Gaming pages are placeholder text; KYC (`users.kyc_level`), age checks, deposit limits and self-exclusion are not built.
+- **Operations**: no production hosting, no error tracking, no backups, no production SMTP.
+- **Frontend**: no automated tests.

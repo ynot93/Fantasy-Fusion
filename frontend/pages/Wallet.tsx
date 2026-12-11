@@ -1,11 +1,13 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
+import { NavLink } from 'react-router-dom';
 // FIX: Import `Variants` from `framer-motion` to correctly type animation variants.
 import { motion, Variants } from 'framer-motion';
 import { fantasyApi } from '../services/fantasyApi';
 import { Transaction } from '../types';
 import { DollarSignIcon, WalletIcon, HourglassIcon, CheckCircleIcon, PlusIcon } from '../components/Icons';
 import Modal from '../components/Modal';
+import { useAuth } from '../context/AuthContext';
 
 const pageVariants = {
   initial: { opacity: 0, y: 20 },
@@ -36,6 +38,7 @@ const TransactionRow: React.FC<{ transaction: Transaction; index: number }> = ({
   const statusInfo = {
     Completed: { icon: CheckCircleIcon, color: 'text-green-400' },
     Pending: { icon: HourglassIcon, color: 'text-yellow-400' },
+    'Awaiting approval': { icon: HourglassIcon, color: 'text-yellow-400' },
     Failed: { icon: CheckCircleIcon, color: 'text-red-400' }, // using CheckCircle as a placeholder for failed icon
   };
   
@@ -67,15 +70,15 @@ const TransactionRow: React.FC<{ transaction: Transaction; index: number }> = ({
 };
 
 const Wallet: React.FC = () => {
+  const { user } = useAuth();
   const [balance, setBalance] = useState(0);
-  const [pendingWinnings, setPendingWinnings] = useState(0);
+  const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isDepositOpen, setIsDepositOpen] = useState(false);
   const [isWithdrawOpen, setIsWithdrawOpen] = useState(false);
   const [depositAmount, setDepositAmount] = useState(100);
   const [withdrawAmount, setWithdrawAmount] = useState(100);
-  const [withdrawPhone, setWithdrawPhone] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const fetchData = useCallback(async () => {
@@ -85,7 +88,6 @@ const Wallet: React.FC = () => {
       fantasyApi.getTransactions(),
     ]);
     setBalance(walletDetails.currentBalance);
-    setPendingWinnings(walletDetails.pendingWinnings);
     setTransactions(transactionHistory);
     setIsLoading(false);
   }, []);
@@ -99,29 +101,35 @@ const Wallet: React.FC = () => {
     setIsSubmitting(true);
     const result = await fantasyApi.deposit(depositAmount);
     setIsSubmitting(false);
-    alert(result.message);
-    if (result.success) {
-      setIsDepositOpen(false);
-      fetchData();
-    }
+    setNotice({ ok: result.success, text: result.message });
+    setIsDepositOpen(false);
+    if (result.success) fetchData();
   };
 
   const handleWithdraw = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!withdrawPhone.trim()) {
-      alert('Please enter an M-Pesa phone number.');
-      return;
-    }
     setIsSubmitting(true);
-    const result = await fantasyApi.withdraw(withdrawAmount, withdrawPhone.trim());
+    const result = await fantasyApi.withdraw(withdrawAmount);
     setIsSubmitting(false);
-    alert(result.message);
-    if (result.success) {
-      setIsWithdrawOpen(false);
-      setWithdrawPhone('');
-      fetchData();
-    }
+    setNotice({ ok: result.success, text: result.message });
+    setIsWithdrawOpen(false);
+    if (result.success) fetchData();
   };
+
+  // A deposit is only credited once M-Pesa confirms it, which happens after the
+  // user enters their PIN. While any transaction is pending, keep the page current.
+  const hasPending = transactions.some(tx => tx.status === 'Pending');
+  useEffect(() => {
+    if (!hasPending) return;
+    const timer = setInterval(fetchData, 10000);
+    return () => clearInterval(timer);
+  }, [hasPending, fetchData]);
+
+  const pendingTotal = transactions
+    .filter(tx => tx.type === 'withdrawal' && (tx.status === 'Pending' || tx.status === 'Awaiting approval'))
+    .reduce((sum, tx) => sum + Math.abs(tx.amount), 0);
+  const needsPhone = !user?.phoneNumber;
+  const needsEmail = !user?.emailVerified;
 
   if (isLoading) {
     return <div className="text-center p-10">Loading wallet details...</div>;
@@ -144,19 +152,32 @@ const Wallet: React.FC = () => {
         <motion.div custom={1} variants={cardVariants} initial="hidden" animate="visible" className="bg-brand-secondary/50 rounded-xl p-6 border border-brand-border">
           <div className="flex items-center gap-4 mb-4">
             <HourglassIcon className="w-6 h-6 text-brand-secondary-accent" />
-            <h2 className="text-lg font-semibold text-slate-300">Pending Winnings</h2>
+            <h2 className="text-lg font-semibold text-slate-300">Withdrawals in Progress</h2>
           </div>
-          <p className="text-4xl font-bold text-white">Ksh {pendingWinnings.toLocaleString()}</p>
-          <p className="text-sm text-slate-400 mt-1">From ongoing or recently finished gameweeks.</p>
+          <p className="text-4xl font-bold text-white">Ksh {pendingTotal.toLocaleString()}</p>
+          <p className="text-sm text-slate-400 mt-1">Already taken from your balance and on its way to M-Pesa.</p>
         </motion.div>
       </div>
 
+      {(needsPhone || needsEmail) && (
+        <div className="mb-6 rounded-lg border border-yellow-500/50 bg-yellow-500/10 p-4 text-sm text-yellow-200 space-y-1">
+          {needsEmail && <p>Confirm your email address before adding funds — check your inbox for the link we sent.</p>}
+          {needsPhone && <p>Add your M-Pesa number before adding or withdrawing funds.</p>}
+          <NavLink to="/profile" className="inline-block font-semibold text-brand-primary-accent hover:underline">Go to my profile</NavLink>
+        </div>
+      )}
+      {notice && (
+        <div role="status" className={`mb-6 rounded-lg border p-4 text-sm ${notice.ok ? 'border-green-500/50 bg-green-500/10 text-green-200' : 'border-red-500/50 bg-red-500/10 text-red-200'}`}>
+          {notice.text}
+        </div>
+      )}
+
       {/* Actions */}
       <div className="flex flex-wrap gap-4 mb-8">
-        <motion.button onClick={() => setIsDepositOpen(true)} whileHover={{ scale: 1.05 }} whileTap={{ scale: 0.95 }} className="flex items-center gap-2 bg-gradient-to-r from-green-500 to-emerald-600 text-white font-bold py-3 px-6 rounded-lg shadow-lg">
+        <motion.button onClick={() => setIsDepositOpen(true)} disabled={needsPhone || needsEmail} whileHover={{ scale: 1.05 }} whileTap={{ scale: 0.95 }} className="flex items-center gap-2 bg-gradient-to-r from-green-500 to-emerald-600 text-white font-bold py-3 px-6 rounded-lg shadow-lg disabled:opacity-50 disabled:cursor-not-allowed">
             <PlusIcon className="w-5 h-5"/> Add Funds
         </motion.button>
-        <motion.button onClick={() => setIsWithdrawOpen(true)} whileHover={{ scale: 1.05 }} whileTap={{ scale: 0.95 }} className="flex items-center gap-2 bg-brand-secondary text-white font-bold py-3 px-6 rounded-lg border border-brand-border">
+        <motion.button onClick={() => setIsWithdrawOpen(true)} disabled={needsPhone} whileHover={{ scale: 1.05 }} whileTap={{ scale: 0.95 }} className="flex items-center gap-2 bg-brand-secondary text-white font-bold py-3 px-6 rounded-lg border border-brand-border disabled:opacity-50 disabled:cursor-not-allowed">
             <DollarSignIcon className="w-5 h-5"/> Withdraw
         </motion.button>
       </div>
@@ -192,12 +213,14 @@ const Wallet: React.FC = () => {
               type="number"
               id="depositAmount"
               value={depositAmount}
-              min={1}
+              min={10}
+              step={1}
               onChange={(e) => setDepositAmount(Number(e.target.value))}
               className="mt-1 block w-full bg-brand-dark border border-brand-border rounded-md shadow-sm py-2 px-3 text-white focus:outline-none focus:ring-brand-primary-accent focus:border-brand-primary-accent"
               required
             />
           </div>
+          <p className="text-sm text-slate-400">We'll send an M-Pesa prompt to <span className="text-white font-medium">{user?.phoneNumber}</span>. Enter your PIN there to complete the deposit.</p>
           <motion.button
             type="submit"
             disabled={isSubmitting}
@@ -218,24 +241,15 @@ const Wallet: React.FC = () => {
               type="number"
               id="withdrawAmount"
               value={withdrawAmount}
-              min={1}
+              min={10}
+              max={balance}
+              step={1}
               onChange={(e) => setWithdrawAmount(Number(e.target.value))}
               className="mt-1 block w-full bg-brand-dark border border-brand-border rounded-md shadow-sm py-2 px-3 text-white focus:outline-none focus:ring-brand-primary-accent focus:border-brand-primary-accent"
               required
             />
           </div>
-          <div>
-            <label htmlFor="withdrawPhone" className="block text-sm font-medium text-slate-300">M-Pesa Phone Number</label>
-            <input
-              type="tel"
-              id="withdrawPhone"
-              value={withdrawPhone}
-              onChange={(e) => setWithdrawPhone(e.target.value)}
-              placeholder="e.g. 2547XXXXXXXX"
-              className="mt-1 block w-full bg-brand-dark border border-brand-border rounded-md shadow-sm py-2 px-3 text-white focus:outline-none focus:ring-brand-primary-accent focus:border-brand-primary-accent"
-              required
-            />
-          </div>
+          <p className="text-sm text-slate-400">Sent to your M-Pesa number <span className="text-white font-medium">{user?.phoneNumber}</span>. You can change it on your profile.</p>
           <motion.button
             type="submit"
             disabled={isSubmitting}

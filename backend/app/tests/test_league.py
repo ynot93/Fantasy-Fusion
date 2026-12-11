@@ -1,4 +1,3 @@
-import pytest_asyncio
 import pytest
 
 @pytest.mark.asyncio

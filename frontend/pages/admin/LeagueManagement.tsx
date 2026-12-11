@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
-import { AdminLeague, LeagueStatus } from '../../types';
+import { AdminLeague, LEAGUE_STATUS_LABELS as statusLabels, LEAGUE_STATUS_COLORS as statusColors } from '../../types';
 import { fantasyApi } from '../../services/fantasyApi';
 import { ChevronRightIcon } from '../../components/Icons';
 
@@ -9,18 +9,6 @@ const pageVariants = {
   initial: { opacity: 0, y: 20 },
   in: { opacity: 1, y: 0 },
   out: { opacity: 0, y: -20 },
-};
-
-const statusLabels: Record<LeagueStatus, string> = {
-  open: 'Open',
-  ongoing: 'Ongoing',
-  completed: 'Completed',
-};
-
-const statusColors: Record<LeagueStatus, string> = {
-  open: 'bg-green-500/20 text-green-300',
-  ongoing: 'bg-blue-500/20 text-blue-300',
-  completed: 'bg-slate-500/20 text-slate-400',
 };
 
 const LeagueManagement: React.FC = () => {

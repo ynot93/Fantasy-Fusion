@@ -12,6 +12,10 @@ FPL_API = "https://fantasy.premierleague.com/api"
 
 # --- Caching Logic (Unchanged) ---
 class SimpleTTLCache:
+    # Entries are keyed by FPL manager ID, which callers choose - cap the cache
+    # so it can't be grown without bound.
+    MAX_ENTRIES = 5000
+
     def __init__(self):
         self._store: Dict[str, tuple[datetime, Any]] = {}
         self._lock = asyncio.Lock()
@@ -28,7 +32,14 @@ class SimpleTTLCache:
 
     async def set(self, key: str, data: Any, ttl_seconds: int = 60):
         async with self._lock:
-            self._store[key] = (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds), data)
+            now = datetime.now(timezone.utc)
+            if len(self._store) >= self.MAX_ENTRIES:
+                # Drop what has expired; if that isn't enough, drop the entries closest to expiring.
+                self._store = {k: v for k, v in self._store.items() if v[0] > now}
+                if len(self._store) >= self.MAX_ENTRIES:
+                    for k, _ in sorted(self._store.items(), key=lambda kv: kv[1][0])[: self.MAX_ENTRIES // 10]:
+                        del self._store[k]
+            self._store[key] = (now + timedelta(seconds=ttl_seconds), data)
 
 _cache = SimpleTTLCache()
 
@@ -118,3 +129,16 @@ class FPLAdapter:
             raise
         except Exception as e:
             raise Exception(f"Failed to get picks: {e}")
+
+    async def get_entry_history(self, entry_id: int, ttl: int = 600, use_cache: bool = True) -> dict:
+        """A manager's season so far: `current` is a list with one item per
+        gameweek played (`event`, `points`, `event_transfers_cost`, ...).
+        Public - no FPL login needed."""
+        cache_key = f"history-{entry_id}"
+        if use_cache:
+            cached = await _cache.get(cache_key)
+            if cached:
+                return cached
+        data = await self._get_json(f"/entry/{entry_id}/history/")
+        await _cache.set(cache_key, data, ttl_seconds=ttl)
+        return data

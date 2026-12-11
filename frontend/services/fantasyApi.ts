@@ -1,12 +1,23 @@
-
-import { League, Member, UserProfile, PlayerStat, Transaction, AdminUser, UserStatus, UserRole, AdminLeague, LeagueStatus, AdminTransaction, FraudAlert, HomepageContent, Announcement, HelpArticle, AnalyticsData, SystemSettingsData, Backup, FplSummary, AuthUser, FplTeamPreview, FplVerificationStatus } from '../types';
-import { apiFetch, ApiError } from './http';
+import {
+  League, Member, Transaction, AdminUser, UserStatus, UserRole, AdminLeague, LeagueStatus, AdminTransaction,
+  FplSummary, AuthUser, FplTeamPreview, FplVerificationStatus, PrizeScheme, FinanceSummary, AdminDashboardStats,
+  SystemHealth, AuditLogEntry, ContentPage,
+} from '../types';
+import { apiFetch, errorMessage } from './http';
 import { centsToKsh, kshToCents } from './money';
+
+// Every method here calls the real backend. Backend shapes (snake_case, integer
+// ids, cents) are mapped to frontend shapes (camelCase, string ids, shillings)
+// in this file and nowhere else.
+
+type Result = { success: boolean; message: string };
 
 interface BackendUserResponse {
   id: number;
   email: string;
   username: string;
+  email_verified: boolean;
+  phone_number: string | null;
   fpl_manager_id: number | null;
   fpl_verified: boolean;
   role: string;
@@ -23,6 +34,8 @@ const toAuthUser = (u: BackendUserResponse): AuthUser => ({
   id: String(u.id),
   email: u.email,
   username: u.username,
+  emailVerified: u.email_verified,
+  phoneNumber: u.phone_number,
   fplManagerId: u.fpl_manager_id,
   fplVerified: u.fpl_verified,
   role: u.role as AuthUser['role'],
@@ -44,47 +57,79 @@ interface BackendFplLinkResponse {
   };
 }
 
+// Members never carry an email address - the backend doesn't send one.
 interface BackendLeagueMember {
   id: number;
-  email: string;
+  username: string;
   fpl_manager_id: number | null;
-  role: string;
   name?: string | null;
   team_name?: string | null;
   points?: number | null;
+  rank?: number | null;
 }
 
 interface BackendLeague {
   id: number;
-  code: string;
+  code: string | null;
   name: string;
+  status: LeagueStatus;
   created_by_id: number;
   is_private: boolean;
   max_members: number | null;
   entry_fee_cents: number;
   prize_pool_cents: number;
+  prize_scheme: PrizeScheme;
+  start_event: number | null;
+  end_event: number | null;
+  member_count: number;
+  is_member: boolean;
   members: BackendLeagueMember[];
 }
 
 const toMember = (m: BackendLeagueMember): Member => ({
   id: String(m.id),
-  name: m.name ?? m.email,
+  name: m.name ?? m.username,
   teamName: m.team_name ?? '—',
   points: m.points ?? 0,
+  rank: m.rank ?? null,
 });
+
+// Ranked members first (by rank), then by points
+const byStanding = (a: Member, b: Member) =>
+  (a.rank ?? Infinity) - (b.rank ?? Infinity) || b.points - a.points;
+
+const toLeague = (l: BackendLeague): League => ({
+  id: String(l.id),
+  code: l.code,
+  name: l.name,
+  status: l.status,
+  entryFee: centsToKsh(l.entry_fee_cents),
+  maxMembers: l.max_members,
+  memberCount: l.member_count,
+  members: l.members.map(toMember).sort(byStanding),
+  isMember: l.is_member,
+  isPrivate: l.is_private,
+  prizePool: centsToKsh(l.prize_pool_cents),
+  prizeScheme: l.prize_scheme ?? {},
+  startEvent: l.start_event,
+  endEvent: l.end_event,
+});
+
+type BackendTxType = 'DEPOSIT' | 'WITHDRAW' | 'LEAGUE_CONTRIBUTION' | 'PAYOUT' | 'HOUSE_FEE' | 'ADJUSTMENT';
+type BackendTxStatus = 'PENDING' | 'AWAITING_APPROVAL' | 'SUCCEEDED' | 'FAILED';
 
 interface BackendTransaction {
   id: number;
   league_id: number | null;
-  type: 'DEPOSIT' | 'WITHDRAW' | 'LEAGUE_CONTRIBUTION' | 'PAYOUT' | 'HOUSE_FEE' | 'ADJUSTMENT';
+  type: BackendTxType;
   provider: string | null;
   amount_cents: number;
   currency: string;
-  status: 'PENDING' | 'SUCCEEDED' | 'FAILED';
+  status: BackendTxStatus;
   created_at: string;
 }
 
-const TX_TYPE_MAP: Record<BackendTransaction['type'], Transaction['type']> = {
+const TX_TYPE_MAP: Record<BackendTxType, Transaction['type']> = {
   DEPOSIT: 'deposit',
   WITHDRAW: 'withdrawal',
   LEAGUE_CONTRIBUTION: 'entry_fee',
@@ -93,13 +138,14 @@ const TX_TYPE_MAP: Record<BackendTransaction['type'], Transaction['type']> = {
   ADJUSTMENT: 'adjustment',
 };
 
-const TX_STATUS_MAP: Record<BackendTransaction['status'], Transaction['status']> = {
+const TX_STATUS_MAP: Record<BackendTxStatus, Transaction['status']> = {
   PENDING: 'Pending',
+  AWAITING_APPROVAL: 'Awaiting approval',
   SUCCEEDED: 'Completed',
   FAILED: 'Failed',
 };
 
-const TX_DESCRIPTIONS: Record<BackendTransaction['type'], string> = {
+const TX_DESCRIPTIONS: Record<BackendTxType, string> = {
   DEPOSIT: 'Deposit',
   WITHDRAW: 'Withdrawal',
   LEAGUE_CONTRIBUTION: 'League Entry',
@@ -116,7 +162,7 @@ const toTransaction = (t: BackendTransaction): Transaction => {
   return {
     id: String(t.id),
     date: t.created_at,
-    description: `${TX_DESCRIPTIONS[t.type]}${t.provider ? ` via ${t.provider}` : ''}`,
+    description: `${TX_DESCRIPTIONS[t.type]}${t.provider ? ' via M-Pesa' : ''}`,
     amount: centsToKsh(signedCents),
     type: TX_TYPE_MAP[t.type],
     status: TX_STATUS_MAP[t.status],
@@ -133,8 +179,22 @@ interface BackendAdminUser {
   created_at: string;
 }
 
-const avatarFor = (seed: string): string =>
-  `https://ui-avatars.com/api/?name=${encodeURIComponent(seed)}&background=1e293b&color=fff`;
+// Initials avatar drawn locally: no user names are sent to a third-party avatar service.
+const avatarFor = (seed: string): string => {
+  const initials = seed.replace(/[^a-zA-Z0-9]/g, '').slice(0, 2).toUpperCase() || '?';
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#1e293b"/><text x="32" y="41" font-family="sans-serif" font-size="26" fill="#fff" text-anchor="middle">${initials}</text></svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+};
+
+const toAdminUser = (u: BackendAdminUser): AdminUser => ({
+  id: String(u.id),
+  name: u.username,
+  email: u.email,
+  avatarUrl: avatarFor(u.username),
+  role: u.role,
+  status: u.status,
+  joinedDate: u.created_at,
+});
 
 interface BackendAdminLeague {
   id: number;
@@ -146,8 +206,13 @@ interface BackendAdminLeague {
   status: LeagueStatus;
   entry_fee_cents: number;
   prize_pool_cents: number;
+  house_cents: number;
   participant_count: number;
+  prize_scheme: PrizeScheme;
   official: boolean;
+  start_event: number | null;
+  end_event: number | null;
+  settled_at: string | null;
   creator: { id: number; username: string } | null;
   members?: BackendLeagueMember[];
 }
@@ -161,229 +226,92 @@ const toAdminLeague = (l: BackendAdminLeague): AdminLeague => ({
   participants: l.participant_count,
   maxParticipants: l.max_members,
   prizePool: centsToKsh(l.prize_pool_cents),
+  houseCut: centsToKsh(l.house_cents),
+  prizeScheme: l.prize_scheme ?? {},
   status: l.status,
-  members: (l.members ?? []).map(toMember).sort((a, b) => b.points - a.points),
+  startEvent: l.start_event,
+  endEvent: l.end_event,
+  isSettled: l.settled_at !== null,
+  members: (l.members ?? []).map(toMember).sort(byStanding),
 });
 
-const toAdminUser = (u: BackendAdminUser): AdminUser => ({
-  id: String(u.id),
-  name: u.username,
-  email: u.email,
-  avatarUrl: avatarFor(u.username),
-  role: u.role,
-  status: u.status,
-  joinedDate: u.created_at,
+interface BackendAdminTransaction extends BackendTransaction {
+  user: { id: number; username: string; email: string };
+  destination: string | null;
+  note: string | null;
+}
+
+const toAdminTransaction = (t: BackendAdminTransaction): AdminTransaction => ({
+  ...toTransaction(t),
+  user: { id: String(t.user.id), name: t.user.username, email: t.user.email, avatarUrl: avatarFor(t.user.username) },
+  destination: t.destination,
+  note: t.note,
 });
 
-const toLeague = (l: BackendLeague): League => ({
-  id: String(l.id),
-  code: l.code,
-  name: l.name,
-  entryFee: centsToKsh(l.entry_fee_cents),
-  maxMembers: l.max_members,
-  members: l.members.map(toMember).sort((a, b) => b.points - a.points),
-  isPrivate: l.is_private,
-  prizePool: centsToKsh(l.prize_pool_cents),
+interface BackendContent {
+  id: number;
+  title: string;
+  slug: string;
+  body: string;
+  updated_at: string;
+}
+
+const toContentPage = (c: BackendContent): ContentPage => ({
+  id: String(c.id), title: c.title, slug: c.slug, body: c.body, updatedAt: c.updated_at,
 });
 
-const currentUser: UserProfile = {
-    id: 'user_current',
-    name: 'Alex Mercer',
-    email: 'alex.mercer@email.com',
-    fplTeamId: '1234567',
-    avatarUrl: 'https://picsum.photos/seed/alex/100/100',
-    teamName: 'Mercer FC',
-};
-
-
-const mockPlayerStats: PlayerStat[] = [
-    { id: 'p1', name: 'Erling Haaland', team: 'Man City', position: 'FWD', price: 14.2, goals: 27, assists: 7, cleanSheets: 10, selectionPercent: 58.1 },
-    { id: 'p2', name: 'Cole Palmer', team: 'Chelsea', position: 'MID', price: 7.9, goals: 22, assists: 11, cleanSheets: 8, selectionPercent: 45.3 },
-    { id: 'p3', name: 'Bukayo Saka', team: 'Arsenal', position: 'MID', price: 9.2, goals: 16, assists: 9, cleanSheets: 16, selectionPercent: 62.5 },
-    { id: 'p4', name: 'William Saliba', team: 'Arsenal', position: 'DEF', price: 6.1, goals: 2, assists: 1, cleanSheets: 18, selectionPercent: 55.2 },
-    { id: 'p5', name: 'Alisson Becker', team: 'Liverpool', position: 'GK', price: 5.8, goals: 0, assists: 1, cleanSheets: 9, saves: 76, selectionPercent: 12.0 },
-    { id: 'p6', name: 'Son Heung-min', team: 'Spurs', position: 'MID', price: 9.9, goals: 17, assists: 10, cleanSheets: 7, selectionPercent: 30.7 },
-    { id: 'p7', name: 'Ollie Watkins', team: 'Aston Villa', position: 'FWD', price: 8.5, goals: 19, assists: 13, cleanSheets: 9, selectionPercent: 40.1 },
-    { id: 'p8', name: 'Gabriel Magalhães', team: 'Arsenal', position: 'DEF', price: 5.4, goals: 4, assists: 0, cleanSheets: 17, selectionPercent: 28.9 },
-    { id: 'p9', name: 'André Onana', team: 'Man Utd', position: 'GK', price: 5.0, goals: 0, assists: 0, cleanSheets: 9, saves: 149, selectionPercent: 20.3 },
-    { id: 'p10', name: 'Mohamed Salah', team: 'Liverpool', position: 'MID', price: 13.3, goals: 18, assists: 10, cleanSheets: 8, selectionPercent: 25.4 },
-];
-
-// Retained only for the still-mocked admin dashboard stat (Phase 6a will replace it).
-const mockTransactions: Transaction[] = [
-    { id: 't1', date: new Date('2024-08-26T10:00:00Z').toISOString(), description: 'Gameweek 2 Winnings', amount: 1800, type: 'winnings', status: 'Completed' },
-    { id: 't2', date: new Date('2024-08-25T15:30:00Z').toISOString(), description: 'Withdrawal to M-Pesa', amount: -2000, type: 'withdrawal', status: 'Completed' },
-    { id: 't3', date: new Date('2024-08-20T11:00:00Z').toISOString(), description: 'League Entry: High Rollers', amount: -500, type: 'entry_fee', status: 'Completed' },
-    { id: 't4', date: new Date('2024-08-19T09:00:00Z').toISOString(), description: 'Gameweek 1 Winnings', amount: 900, type: 'winnings', status: 'Pending' },
-    { id: 't5', date: new Date('2024-08-18T14:00:00Z').toISOString(), description: 'Deposit from Card', amount: 1000, type: 'deposit', status: 'Completed' },
-    { id: 't6', date: new Date('2024-08-17T18:00:00Z').toISOString(), description: 'League Entry: Weekend Warriors', amount: -200, type: 'entry_fee', status: 'Completed' },
-];
-
-// Retained only to populate the still-mocked admin transactions list (Phase 6b
-// will replace it with real transactions joined to real users).
-const mockAdminUsers: { id: string; name: string; avatarUrl: string }[] = [
-    { id: 'au1', name: 'Admin User', avatarUrl: 'https://picsum.photos/seed/admin/100/100' },
-    { id: currentUser.id, name: currentUser.name, avatarUrl: currentUser.avatarUrl },
-    { id: 'au2', name: 'Jane Doe', avatarUrl: 'https://picsum.photos/seed/jane/100/100' },
-    { id: 'au3', name: 'John Smith', avatarUrl: 'https://picsum.photos/seed/john/100/100' },
-    { id: 'au4', name: 'Emily White', avatarUrl: 'https://picsum.photos/seed/emily/100/100' },
-    { id: 'au5', name: 'Michael Brown', avatarUrl: 'https://picsum.photos/seed/michael/100/100' },
-    { id: 'au6', name: 'Sarah Green', avatarUrl: 'https://picsum.photos/seed/sarah/100/100' },
-    { id: 'au7', name: 'David Black', avatarUrl: 'https://picsum.photos/seed/david/100/100' },
-    { id: 'au8', name: 'Laura Grey', avatarUrl: 'https://picsum.photos/seed/laura/100/100' },
-    { id: 'au9', name: 'Chris Blue', avatarUrl: 'https://picsum.photos/seed/chris/100/100' },
-    { id: 'au10', name: 'Patricia Yellow', avatarUrl: 'https://picsum.photos/seed/patricia/100/100' },
-];
-
-const mockAdminTransactions: AdminTransaction[] = [
-    { id: 'at1', user: mockAdminUsers[1], date: '2024-08-26T10:00:00Z', description: 'Gameweek 2 Winnings', amount: 1800, type: 'winnings', status: 'Completed' },
-    { id: 'at2', user: mockAdminUsers[2], date: '2024-08-26T09:00:00Z', description: 'Deposit via M-Pesa', amount: 500, type: 'deposit', status: 'Completed' },
-    { id: 'at3', user: mockAdminUsers[3], date: '2024-08-25T18:00:00Z', description: 'Withdrawal Request', amount: -1000, type: 'withdrawal', status: 'Pending' },
-    { id: 'at4', user: mockAdminUsers[4], date: '2024-08-25T11:00:00Z', description: 'League Entry: Elite', amount: -200, type: 'entry_fee', status: 'Completed' },
-    { id: 'at5', user: mockAdminUsers[5], date: '2024-08-24T14:20:00Z', description: 'League Entry: Pro', amount: -100, type: 'entry_fee', status: 'Completed' },
-    { id: 'at6', user: mockAdminUsers[6], date: '2024-08-23T16:00:00Z', description: 'Deposit via Card', amount: 2000, type: 'deposit', status: 'Completed' },
-    { id: 'at7', user: mockAdminUsers[7], date: '2024-08-22T10:00:00Z', description: 'Deposit via Card', amount: 500, type: 'deposit', status: 'Failed' },
-    { id: 'at8', user: mockAdminUsers[8], date: '2024-08-21T12:00:00Z', description: 'Gameweek 1 Winnings', amount: 450, type: 'winnings', status: 'Completed' },
-    { id: 'at9', user: mockAdminUsers[9], date: '2024-08-20T08:45:00Z', description: 'Withdrawal to Bank', amount: -5000, type: 'withdrawal', status: 'Completed' },
-    { id: 'at10', user: mockAdminUsers[10], date: '2024-08-19T20:00:00Z', description: 'League Entry: High Roller', amount: -500, type: 'entry_fee', status: 'Completed' },
-];
-
-const mockFraudAlerts: FraudAlert[] = [
-    { id: 'fa1', level: 'High', message: 'User au3 attempted 5 failed withdrawals in 1 hour.', timestamp: '2024-08-26T11:05:00Z', userId: 'au3' },
-    { id: 'fa2', level: 'Medium', message: 'Multiple accounts (au4, au8) logged in from the same IP address.', timestamp: '2024-08-26T08:20:00Z', userId: 'au4' },
-    { id: 'fa3', level: 'Low', message: 'Unusual deposit amount from user au9.', timestamp: '2024-08-25T19:30:00Z', userId: 'au9' },
-];
-
-let mockHomepageContent: HomepageContent = {
-    heroTitle: 'Where Fantasy Football<br />Meets <span class="text-brand-primary-accent">Real Winnings</span>',
-    heroSubtitle: 'Join weekly competitive leagues, challenge other managers, and win cash prizes based on your FPL team\'s performance.',
-    bannerImageUrl: '/img/hero-banner.jpg',
-};
-
-let mockAnnouncements: Announcement[] = [
-    { id: 'an1', title: 'New Season, New Features!', content: 'Welcome to the 2024/2025 season! We\'ve rolled out a new user dashboard and improved performance across the site. Good luck managers!', date: '2024-08-15T10:00:00Z', status: 'Published' },
-    { id: 'an2', title: 'Gameweek 3 Payouts Processed', content: 'All winnings for Gameweek 3 have been processed. Please check your wallets. Contact support if you have any issues.', date: '2024-08-28T14:00:00Z', status: 'Published' },
-    { id: 'an3', title: 'Upcoming System Maintenance', content: 'We will be undergoing scheduled maintenance on September 5th from 02:00 to 04:00. The platform may be unavailable during this time.', date: '2024-09-01T18:00:00Z', status: 'Draft' },
-];
-
-let mockHelpArticles: HelpArticle[] = [
-    { id: 'ha1', question: 'How are winners determined?', answer: 'Winners are determined based on the highest Fantasy Premier League points accumulated for that specific gameweek. In case of a tie, the prize is split equally.', category: 'Gameplay', lastUpdated: '2024-07-20T11:00:00Z' },
-    { id: 'ha2', question: 'How do I withdraw my winnings?', answer: 'Navigate to your Wallet page, click the "Withdraw" button, and follow the instructions. We support withdrawals via M-Pesa and Bank Transfer.', category: 'Payments', lastUpdated: '2024-08-01T09:30:00Z' },
-    { id: 'ha3', question: 'Is this app affiliated with the official FPL?', answer: 'No, FPL Nexus is a third-party application and is not affiliated with the official Fantasy Premier League (FPL).', category: 'General', lastUpdated: '2024-06-10T15:00:00Z' },
-    { id: 'ha4', question: 'What is the 10% service fee for?', answer: 'The 10% service fee helps us cover operational costs, including server maintenance, payment processing fees, and continuous development to bring you new features and a better experience.', category: 'Payments', lastUpdated: '2024-07-25T16:45:00Z' },
-];
-
-const mockAnalyticsData: AnalyticsData = {
-  userTrends: [
-    { period: 'DAU', value: 152 },
-    { period: 'WAU', value: 876 },
-    { period: 'MAU', value: 2450 },
-  ],
-  retentionCohorts: [
-    { cohort: 'Aug 1 - Aug 7', newUsers: 250, weeklyRetention: [100, 62.4, 51.2, 45.6, 40.0, 35.2, 31.8, 28.1] },
-    { cohort: 'Aug 8 - Aug 14', newUsers: 310, weeklyRetention: [100, 65.1, 53.5, 48.2, 42.1, 38.7, 34.5, null] },
-    { cohort: 'Aug 15 - Aug 21', newUsers: 285, weeklyRetention: [100, 60.7, 50.1, 44.3, 39.8, 36.1, null, null] },
-    { cohort: 'Aug 22 - Aug 28', newUsers: 350, weeklyRetention: [100, 68.2, 55.9, 50.1, 45.3, null, null, null] },
-    { cohort: 'Aug 29 - Sep 4', newUsers: 320, weeklyRetention: [100, 64.5, 52.8, 47.0, null, null, null, null] },
-    { cohort: 'Sep 5 - Sep 11', newUsers: 410, weeklyRetention: [100, 70.1, 58.2, null, null, null, null, null] },
-    { cohort: 'Sep 12 - Sep 18', newUsers: 380, weeklyRetention: [100, 66.8, null, null, null, null, null, null] },
-    { cohort: 'Sep 19 - Today', newUsers: 290, weeklyRetention: [100, null, null, null, null, null, null, null] },
-  ],
-  topLeagues: [
-    { id: 'l5', name: 'Ksh 1000 Legends Arena', participants: 19, prizePool: 17100 },
-    { id: 'l1', name: 'Ksh 100 Pro League #1', participants: 20, prizePool: 1800 },
-    { id: 'l3', name: 'Ksh 200 Elite Challenge', participants: 18, prizePool: 3240 },
-    { id: 'l2', name: 'Ksh 100 Pro League #2', participants: 15, prizePool: 1350 },
-    { id: 'l4', name: 'Ksh 500 High Rollers', participants: 7, prizePool: 3150 },
-  ],
-  topPlayers: [
-    { id: 'au1', name: 'Admin User', avatarUrl: 'https://picsum.photos/seed/admin/100/100', totalWinnings: 18000 },
-    { id: 'au9', name: 'Chris Blue', avatarUrl: 'https://picsum.photos/seed/chris/100/100', totalWinnings: 12500 },
-    { id: 'au2', name: 'Jane Doe', avatarUrl: 'https://picsum.photos/seed/jane/100/100', totalWinnings: 9800 },
-    { id: 'au6', name: 'Sarah Green', avatarUrl: 'https://picsum.photos/seed/sarah/100/100', totalWinnings: 7200 },
-    { id: currentUser.id, name: currentUser.name, avatarUrl: currentUser.avatarUrl, totalWinnings: 5500 },
-  ],
-};
-
-let mockSystemSettings: SystemSettingsData = {
-    apiKeys: {
-        fpl: 'fpl_live_xxxxxxxxxxxx',
-        stripePublic: 'pk_test_xxxxxxxxxxxx',
-        stripeSecret: 'sk_test_xxxxxxxxxxxx',
-        mpesaKey: 'mpesa_key_xxxxxxxx',
-        mpesaSecret: 'mpesa_secret_xxxxxxxx',
-    },
-    branding: {
-        appName: 'FPL Nexus',
-        primaryColor: '#58A6FF',
-        secondaryColor: '#F778BA',
-    },
-    backups: [
-        { id: 'bkp1', timestamp: new Date(Date.now() - 86400000).toISOString(), size: '15.2 MB' },
-        { id: 'bkp2', timestamp: new Date(Date.now() - 7 * 86400000).toISOString(), size: '14.8 MB' },
-        { id: 'bkp3', timestamp: new Date(Date.now() - 30 * 86400000).toISOString(), size: '14.5 MB' },
-    ]
-};
-
-
-const simulateDelay = <T,>(data: T): Promise<T> =>
-  new Promise(resolve => setTimeout(() => resolve(JSON.parse(JSON.stringify(data))), 500 + Math.random() * 800));
-
-const joinByCode = async (code: string): Promise<{ success: boolean; message: string }> => {
+/** Run a request whose outcome the UI reports as a success/failure message. */
+const attempt = async (run: () => Promise<string>, fallback: string): Promise<Result> => {
   try {
-    const joined = await apiFetch<BackendLeague>('/leagues/join', {
-      method: 'POST',
-      body: { code },
-    });
-    return { success: true, message: `Successfully joined ${joined.name}!` };
+    return { success: true, message: await run() };
   } catch (err) {
-    const message = err instanceof ApiError && typeof err.detail === 'string' ? err.detail : 'Could not join league.';
-    return { success: false, message };
+    return { success: false, message: errorMessage(err, fallback) };
   }
 };
 
-export const fantasyApi = {
-  login: async (email: string, password: string): Promise<{ accessToken: string; refreshToken: string; user: AuthUser }> => {
-    const res = await apiFetch<BackendTokenResponse>('/auth/login', {
-      method: 'POST',
-      body: { email, password },
-      auth: false,
-    });
-    return toTokens(res);
-  },
+const joinByCode = (code: string): Promise<Result> =>
+  attempt(async () => {
+    const joined = await apiFetch<BackendLeague>('/leagues/join', { method: 'POST', body: { code } });
+    return `Successfully joined ${joined.name}!`;
+  }, 'Could not join league.');
 
-  signup: async (email: string, password: string): Promise<{ accessToken: string; refreshToken: string; user: AuthUser }> => {
-    const res = await apiFetch<BackendTokenResponse>('/auth/signup', {
-      method: 'POST',
-      body: { email, password },
-      auth: false,
-    });
-    return toTokens(res);
-  },
+export const fantasyApi = {
+  // ---------------------------------------------------------------- auth
+  login: async (email: string, password: string) =>
+    toTokens(await apiFetch<BackendTokenResponse>('/auth/login', { method: 'POST', body: { email, password }, auth: false })),
+
+  signup: async (email: string, password: string) =>
+    toTokens(await apiFetch<BackendTokenResponse>('/auth/signup', { method: 'POST', body: { email, password }, auth: false })),
+
+  refreshSession: async (refreshToken: string) =>
+    toTokens(await apiFetch<BackendTokenResponse>('/auth/refresh', { method: 'POST', body: { refresh_token: refreshToken }, auth: false })),
 
   // Always resolves the same way whether or not the email has an account
   requestPasswordReset: async (email: string): Promise<string> => {
-    const res = await apiFetch<{ detail: string }>('/auth/password-reset/request', {
-      method: 'POST',
-      body: { email },
-      auth: false,
-    });
+    const res = await apiFetch<{ detail: string }>('/auth/password-reset/request', { method: 'POST', body: { email }, auth: false });
     return res.detail;
   },
 
   confirmPasswordReset: async (token: string, password: string): Promise<string> => {
-    const res = await apiFetch<{ detail: string }>('/auth/password-reset/confirm', {
-      method: 'POST',
-      body: { token, password },
-      auth: false,
-    });
+    const res = await apiFetch<{ detail: string }>('/auth/password-reset/confirm', { method: 'POST', body: { token, password }, auth: false });
     return res.detail;
   },
 
-  getMe: async (): Promise<AuthUser> => {
-    return toAuthUser(await apiFetch<BackendUserResponse>('/auth/me'));
-  },
+  // Confirms the address using the token from the emailed link
+  verifyEmail: async (token: string): Promise<AuthUser> =>
+    toAuthUser(await apiFetch<BackendUserResponse>('/auth/verify-email', { method: 'POST', body: { token }, auth: false })),
 
+  resendVerificationEmail: (): Promise<Result> =>
+    attempt(async () => (await apiFetch<{ detail: string }>('/auth/verify-email/resend', { method: 'POST' })).detail,
+      'Could not send the confirmation email.'),
+
+  getMe: async (): Promise<AuthUser> => toAuthUser(await apiFetch<BackendUserResponse>('/auth/me')),
+
+  // phoneNumber must be 2547XXXXXXXX or 2541XXXXXXXX
+  updatePhoneNumber: async (phoneNumber: string): Promise<AuthUser> =>
+    toAuthUser(await apiFetch<BackendUserResponse>('/auth/me', { method: 'PATCH', body: { phone_number: phoneNumber } })),
+
+  // ---------------------------------------------------------------- FPL
   // `team` is a bare manager ID or a pasted FPL Points-page URL; the backend parses either
   linkFplTeam: async (team: string): Promise<{ user: AuthUser; team: FplTeamPreview }> => {
     const res = await apiFetch<BackendFplLinkResponse>('/fpl/link', { method: 'POST', body: { team } });
@@ -403,342 +331,221 @@ export const fantasyApi = {
     return { linked: res.linked, verified: res.verified, leagueCode: res.league_code };
   },
 
-  verifyFplTeam: async (): Promise<AuthUser> => {
-    return toAuthUser(await apiFetch<BackendUserResponse>('/fpl/verify', { method: 'POST' }));
+  verifyFplTeam: async (): Promise<AuthUser> =>
+    toAuthUser(await apiFetch<BackendUserResponse>('/fpl/verify', { method: 'POST' })),
+
+  getFplSummary: async (fplManagerId: number): Promise<FplSummary> => {
+    const [entry, bootstrap] = await Promise.all([
+      apiFetch<{ name: string; summary_overall_points: number; summary_overall_rank: number; summary_event_points: number }>(`/fpl/entry/${fplManagerId}`),
+      apiFetch<{ total_players: number }>('/fpl/bootstrap', { auth: false }),
+    ]);
+    return {
+      teamName: entry.name,
+      overallPoints: entry.summary_overall_points,
+      overallRank: entry.summary_overall_rank,
+      gameweekPoints: entry.summary_event_points,
+      totalPlayers: bootstrap.total_players,
+    };
   },
 
-  getPublicLeagues: async (): Promise<League[]> => {
-    const leagues = await apiFetch<BackendLeague[]>('/leagues/?is_private=false');
-    return leagues.map(toLeague);
-  },
+  // ---------------------------------------------------------------- leagues
+  getPublicLeagues: async (): Promise<League[]> =>
+    (await apiFetch<BackendLeague[]>('/leagues/?is_private=false')).map(toLeague),
 
-  getMyLeagues: async (): Promise<League[]> => {
-    const leagues = await apiFetch<BackendLeague[]>('/leagues/mine');
-    return leagues.map(toLeague);
-  },
+  getMyLeagues: async (): Promise<League[]> =>
+    (await apiFetch<BackendLeague[]>('/leagues/mine')).map(toLeague),
 
   getLeagueDetails: async (leagueId: string): Promise<League | undefined> => {
     try {
-      const league = await apiFetch<BackendLeague>(`/leagues/${leagueId}`);
-      return toLeague(league);
+      return toLeague(await apiFetch<BackendLeague>(`/leagues/${leagueId}`));
     } catch {
       return undefined;
     }
   },
 
-  joinLeague: async (leagueId: string): Promise<{ success: boolean; message: string }> => {
+  // Joining a league with an entry fee takes the fee from the wallet in the same step
+  joinLeague: async (leagueId: string): Promise<Result> => {
     try {
       const league = await apiFetch<BackendLeague>(`/leagues/${leagueId}`);
+      if (!league.code) return { success: false, message: 'This league needs an invite code.' };
       return await joinByCode(league.code);
     } catch (err) {
-      const message = err instanceof ApiError && typeof err.detail === 'string' ? err.detail : 'Could not join league.';
-      return { success: false, message };
+      return { success: false, message: errorMessage(err, 'Could not join league.') };
     }
   },
 
-  joinLeagueByCode: (code: string): Promise<{ success: boolean; message: string }> => {
-    return joinByCode(code);
-  },
+  joinLeagueByCode: (code: string): Promise<Result> => joinByCode(code),
 
+  // The creator joins their own league, so a league with an entry fee charges them on creation
   createLeague: async (name: string, entryFee: number, isPrivate: boolean, maxMembers: number): Promise<{ success: true, newLeague: League } | { success: false, message: string }> => {
     try {
       const league = await apiFetch<BackendLeague>('/leagues/', {
         method: 'POST',
-        body: {
-          name,
-          is_private: isPrivate,
-          max_members: maxMembers,
-          entry_fee_cents: kshToCents(entryFee),
-        },
+        body: { name, is_private: isPrivate, max_members: maxMembers, entry_fee_cents: kshToCents(entryFee) },
       });
       return { success: true, newLeague: toLeague(league) };
     } catch (err) {
-      const message = err instanceof ApiError && typeof err.detail === 'string' ? err.detail : 'Could not create league.';
-      return { success: false, message };
+      return { success: false, message: errorMessage(err, 'Could not create league.') };
     }
   },
-  
-  getUserProfile: (): Promise<UserProfile> => {
-      return simulateDelay(currentUser);
-  },
-  
-  getFplSummary: async (fplManagerId: number): Promise<FplSummary> => {
-      const [entry, bootstrap] = await Promise.all([
-        apiFetch<{ summary_overall_points: number; summary_overall_rank: number; summary_event_points: number }>(`/fpl/entry/${fplManagerId}`),
-        apiFetch<{ total_players: number }>('/fpl/bootstrap'),
-      ]);
-      return {
-        overallPoints: entry.summary_overall_points,
-        overallRank: entry.summary_overall_rank,
-        gameweekPoints: entry.summary_event_points,
-        totalPlayers: bootstrap.total_players,
-      };
+
+  // ---------------------------------------------------------------- wallet
+  getWalletDetails: async (): Promise<{ currentBalance: number }> => {
+    const wallet = await apiFetch<{ user_id: number; balance_cents: number }>('/payments/wallet');
+    return { currentBalance: centsToKsh(wallet.balance_cents) };
   },
 
-  updateUserProfile: (data: Partial<UserProfile>): Promise<UserProfile> => {
-      Object.assign(currentUser, data);
-      return simulateDelay(currentUser);
-  },
+  getTransactions: async (): Promise<Transaction[]> =>
+    (await apiFetch<BackendTransaction[]>('/payments/transactions')).map(toTransaction),
 
-  getPlayerStats: (): Promise<PlayerStat[]> => {
-      return simulateDelay(mockPlayerStats);
-  },
-
-  getWalletDetails: async (): Promise<{ currentBalance: number; pendingWinnings: number; }> => {
-      const [wallet, transactions] = await Promise.all([
-        apiFetch<{ user_id: number; balance_cents: number }>('/payments/wallet'),
-        apiFetch<BackendTransaction[]>('/payments/transactions'),
-      ]);
-      const pendingWinningsCents = transactions
-        .filter(t => t.type === 'PAYOUT' && t.status === 'PENDING')
-        .reduce((sum, t) => sum + t.amount_cents, 0);
-      return {
-        currentBalance: centsToKsh(wallet.balance_cents),
-        pendingWinnings: centsToKsh(pendingWinningsCents),
-      };
-  },
-
-  getTransactions: async (): Promise<Transaction[]> => {
-      const transactions = await apiFetch<BackendTransaction[]>('/payments/transactions');
-      return transactions.map(toTransaction);
-  },
-
-  deposit: async (amountKsh: number, provider: 'MPESA' = 'MPESA'): Promise<{ success: boolean; message: string }> => {
-    try {
+  // Sends an M-Pesa prompt to the phone number on the user's profile
+  deposit: (amountKsh: number): Promise<Result> =>
+    attempt(async () => {
       await apiFetch('/payments/wallet/deposit', {
         method: 'POST',
-        body: {
-          amount_cents: kshToCents(amountKsh),
-          currency: 'KES',
-          provider,
-          idempotency_key: crypto.randomUUID(),
-        },
+        body: { amount_cents: kshToCents(amountKsh), idempotency_key: crypto.randomUUID() },
       });
-      return { success: true, message: 'Deposit initiated — check your phone to complete it.' };
-    } catch (err) {
-      const message = err instanceof ApiError && typeof err.detail === 'string' ? err.detail : 'Could not start deposit.';
-      return { success: false, message };
-    }
-  },
+      return 'Deposit started — enter your M-Pesa PIN on your phone to complete it.';
+    }, 'Could not start deposit.'),
 
-  withdraw: async (amountKsh: number, destination: string, provider: 'MPESA' = 'MPESA'): Promise<{ success: boolean; message: string }> => {
-    try {
-      await apiFetch('/payments/wallet/withdraw', {
+  // Always paid to the phone number on the user's profile
+  withdraw: (amountKsh: number): Promise<Result> =>
+    attempt(async () => {
+      const res = await apiFetch<{ status: string }>('/payments/wallet/withdraw', {
         method: 'POST',
-        body: {
-          amount_cents: kshToCents(amountKsh),
-          destination,
-          provider,
-          idempotency_key: crypto.randomUUID(),
-        },
+        body: { amount_cents: kshToCents(amountKsh), idempotency_key: crypto.randomUUID() },
       });
-      return { success: true, message: 'Withdrawal requested.' };
-    } catch (err) {
-      const message = err instanceof ApiError && typeof err.detail === 'string' ? err.detail : 'Could not start withdrawal.';
-      return { success: false, message };
-    }
+      return res.status === 'AWAITING_APPROVAL'
+        ? 'Withdrawal requested. Withdrawals of this size are reviewed before they are sent.'
+        : 'Withdrawal requested — it will arrive on your M-Pesa shortly.';
+    }, 'Could not start withdrawal.'),
+
+  // ---------------------------------------------------------------- admin: overview
+  getAdminDashboardStats: async (): Promise<AdminDashboardStats> => {
+    const s = await apiFetch<{ total_users: number; active_leagues: number; house_cents: number; transaction_count: number }>('/admin/dashboard/stats');
+    return { totalUsers: s.total_users, activeLeagues: s.active_leagues, houseCut: centsToKsh(s.house_cents), transactionCount: s.transaction_count };
   },
 
-  getAdminDashboardStats: (): Promise<{ totalUsers: number; activeLeagues: number; totalRevenue: number; totalTransfers: number; }> => {
-    // TODO(Phase 6a): back this with GET /admin/dashboard/stats once it exists.
-    const stats = {
-        totalUsers: 104,
-        activeLeagues: 6,
-        totalRevenue: 26640,
-        totalTransfers: mockTransactions.length,
+  getSystemHealth: async (): Promise<SystemHealth> => {
+    const res = await apiFetch<{ status: 'ok' | 'degraded'; checks: Record<string, { ok: boolean; error?: string; seconds_since_last_run?: number | null }> }>('/admin/health');
+    return {
+      status: res.status,
+      checks: Object.entries(res.checks).map(([name, c]) => ({
+        name,
+        ok: c.ok,
+        detail: c.error ?? (c.seconds_since_last_run != null ? `last run ${Math.round(c.seconds_since_last_run / 60)} min ago` : null),
+      })),
     };
-    return simulateDelay(stats);
   },
 
-  // Admin User Management APIs
-  getUsers: async (): Promise<AdminUser[]> => {
-    const users = await apiFetch<BackendAdminUser[]>('/admin/users');
-    return users.map(toAdminUser);
+  getAuditLogs: async (limit = 20): Promise<AuditLogEntry[]> => {
+    const rows = await apiFetch<{ id: number; actor_user_id: number; action: string; target_type: string; target_id: string | null; meta: Record<string, unknown> | null; created_at: string }[]>(`/admin/audit-logs?limit=${limit}`);
+    return rows.map(r => ({
+      id: String(r.id), actorUserId: String(r.actor_user_id), action: r.action, targetType: r.target_type,
+      targetId: r.target_id, meta: r.meta, date: r.created_at,
+    }));
   },
 
-  updateUserStatus: async (userId: string, status: UserStatus): Promise<{ success: boolean }> => {
-    try {
+  // ---------------------------------------------------------------- admin: users
+  getUsers: async (): Promise<AdminUser[]> =>
+    (await apiFetch<BackendAdminUser[]>('/admin/users')).map(toAdminUser),
+
+  updateUserStatus: (userId: string, status: UserStatus): Promise<Result> =>
+    attempt(async () => {
       await apiFetch(`/admin/users/${userId}/suspend?suspend=${status === 'suspended'}`, { method: 'PATCH' });
-      return { success: true };
-    } catch {
-      return { success: false };
-    }
-  },
+      return status === 'suspended' ? 'User suspended.' : 'User reinstated.';
+    }, 'Could not update this user.'),
 
-  updateUserRole: async (userId: string, role: UserRole): Promise<{ success: boolean }> => {
-    try {
+  updateUserRole: (userId: string, role: UserRole): Promise<Result> =>
+    attempt(async () => {
       await apiFetch(`/admin/users/${userId}/role`, { method: 'PATCH', body: { role } });
-      return { success: true };
-    } catch {
-      return { success: false };
-    }
-  },
+      return 'Role updated.';
+    }, 'Could not change this user’s role.'),
 
-  // Admin League Management
-  getAdminLeagues: async (): Promise<AdminLeague[]> => {
-    const leagues = await apiFetch<BackendAdminLeague[]>('/admin/leagues');
-    return leagues.map(toAdminLeague);
-  },
+  // ---------------------------------------------------------------- admin: leagues
+  getAdminLeagues: async (): Promise<AdminLeague[]> =>
+    (await apiFetch<BackendAdminLeague[]>('/admin/leagues')).map(toAdminLeague),
 
   getAdminLeagueDetails: async (leagueId: string): Promise<AdminLeague | undefined> => {
     try {
-      const league = await apiFetch<BackendAdminLeague>(`/admin/leagues/${leagueId}`);
-      return toAdminLeague(league);
+      return toAdminLeague(await apiFetch<BackendAdminLeague>(`/admin/leagues/${leagueId}`));
     } catch {
       return undefined;
     }
   },
 
-  updateLeagueStatus: async (leagueId: string, status: LeagueStatus): Promise<{ success: boolean }> => {
-    try {
-      if (status === 'completed') {
-        await apiFetch(`/admin/leagues/${leagueId}/close`, { method: 'POST' });
+  // An open league is cancelled and refunded; one in progress is completed on its current standings
+  closeLeague: (leagueId: string): Promise<Result> =>
+    attempt(async () => {
+      const res = await apiFetch<{ status: LeagueStatus }>(`/admin/leagues/${leagueId}/close`, { method: 'POST' });
+      return res.status === 'cancelled' ? 'League cancelled and entry fees refunded.' : 'League completed on its current standings.';
+    }, 'Could not close this league.'),
+
+  // Winners and amounts are worked out by the backend from the final standings
+  approveLeaguePayout: (leagueId: string): Promise<Result> =>
+    attempt(async () => {
+      const result = await apiFetch<{ amount_cents: number; payouts: unknown[] }>(`/admin/leagues/${leagueId}/payouts`, { method: 'POST' });
+      return `Paid out Ksh ${centsToKsh(result.amount_cents).toLocaleString()} to ${result.payouts.length} member(s).`;
+    }, 'Could not process payout.'),
+
+  recalculateLeaguePoints: (leagueId: string): Promise<Result> =>
+    attempt(async () => {
+      const res = await apiFetch<{ members_scored: number }>(`/admin/leagues/${leagueId}/recalculate`, { method: 'POST' });
+      return `Standings refreshed from FPL for ${res.members_scored} member(s).`;
+    }, 'Could not recalculate standings.'),
+
+  // ---------------------------------------------------------------- admin: money
+  getAdminTransactions: async (): Promise<AdminTransaction[]> =>
+    (await apiFetch<BackendAdminTransaction[]>('/admin/transactions?limit=200')).map(toAdminTransaction),
+
+  getFinancialSummary: async (): Promise<FinanceSummary> => {
+    const s = await apiFetch<{
+      deposits_cents: number; withdrawals_cents: number; entry_fees_cents: number; payouts_cents: number;
+      house_cents: number; wallets_cents: number; pots_cents: number; pending_withdrawals: number; awaiting_approval: number;
+    }>('/admin/transactions/summary');
+    return {
+      deposits: centsToKsh(s.deposits_cents),
+      withdrawals: centsToKsh(s.withdrawals_cents),
+      entryFees: centsToKsh(s.entry_fees_cents),
+      payouts: centsToKsh(s.payouts_cents),
+      houseCut: centsToKsh(s.house_cents),
+      walletsTotal: centsToKsh(s.wallets_cents),
+      potsTotal: centsToKsh(s.pots_cents),
+      pendingWithdrawals: s.pending_withdrawals,
+      awaitingApproval: s.awaiting_approval,
+    };
+  },
+
+  approveWithdrawal: (transactionId: string): Promise<Result> =>
+    attempt(async () => {
+      await apiFetch(`/admin/transactions/withdrawals/${transactionId}/approve`, { method: 'POST' });
+      return 'Withdrawal approved and sent to M-Pesa.';
+    }, 'Could not approve this withdrawal.'),
+
+  rejectWithdrawal: (transactionId: string, reason: string): Promise<Result> =>
+    attempt(async () => {
+      await apiFetch(`/admin/transactions/withdrawals/${transactionId}/reject`, { method: 'POST', body: { reason } });
+      return 'Withdrawal rejected and the funds returned to the user.';
+    }, 'Could not reject this withdrawal.'),
+
+  // ---------------------------------------------------------------- admin: content
+  getContentPages: async (): Promise<ContentPage[]> =>
+    (await apiFetch<BackendContent[]>('/admin/content')).map(toContentPage),
+
+  // Pass an id to update an existing page; omit it to create one
+  saveContentPage: async (page: { id?: string; title: string; slug: string; body: string }): Promise<Result> =>
+    attempt(async () => {
+      if (page.id) {
+        await apiFetch(`/admin/content/${page.id}`, { method: 'PATCH', body: { title: page.title, body: page.body } });
       } else {
-        await apiFetch(`/admin/leagues/${leagueId}`, { method: 'PATCH', body: { status } });
+        await apiFetch('/admin/content', { method: 'POST', body: { title: page.title, slug: page.slug, body: page.body } });
       }
-      return { success: true };
-    } catch {
-      return { success: false };
-    }
-  },
+      return 'Saved.';
+    }, 'Could not save this page.'),
 
-  approveLeaguePayout: async (leagueId: string, winnerUserId: string): Promise<{ success: boolean; message: string }> => {
-    try {
-      const result = await apiFetch<{ amount_cents: number }>(`/admin/leagues/${leagueId}/payouts`, {
-        method: 'POST',
-        body: { winner_user_id: Number(winnerUserId) },
-      });
-      return { success: true, message: `Paid out Ksh ${centsToKsh(result.amount_cents).toLocaleString()}.` };
-    } catch (err) {
-      const message = err instanceof ApiError && typeof err.detail === 'string' ? err.detail : 'Could not process payout.';
-      return { success: false, message };
-    }
-  },
-
-  recalculateLeaguePoints: async (leagueId: string): Promise<{ success: boolean }> => {
-    // Backend stub today (app/api/routes/admin/leagues.py::recalc) — no real
-    // per-gameweek computation exists yet. Wired so the action is honest
-    // about hitting the real endpoint rather than faking success locally.
-    try {
-      await apiFetch(`/admin/leagues/${leagueId}/recalculate`, { method: 'POST' });
-      return { success: true };
-    } catch {
-      return { success: false };
-    }
-  },
-
-  // Admin Finance APIs
-  getAdminTransactions: (): Promise<AdminTransaction[]> => {
-    return simulateDelay(mockAdminTransactions);
-  },
-
-  getFinancialSummary: (): Promise<{ totalRevenue: number; feesCollected: number; totalPayouts: number; netProfit: number; fraudAlerts: FraudAlert[] }> => {
-    const totalRevenue = mockAdminTransactions.filter(t => t.type === 'entry_fee').reduce((sum, t) => sum - t.amount, 0);
-    const feesCollected = totalRevenue * 0.1;
-    const totalPayouts = mockAdminTransactions.filter(t => t.type === 'winnings').reduce((sum, t) => sum + t.amount, 0);
-    return simulateDelay({
-        totalRevenue: totalRevenue,
-        feesCollected: feesCollected,
-        totalPayouts: totalPayouts,
-        netProfit: feesCollected - (totalPayouts * 0), // Assuming payouts are covered by entry fees
-        fraudAlerts: mockFraudAlerts
-    });
-  },
-
-  // Admin CMS APIs
-  getHomepageContent: (): Promise<HomepageContent> => {
-    return simulateDelay(mockHomepageContent);
-  },
-  
-  updateHomepageContent: (content: HomepageContent): Promise<{ success: boolean }> => {
-    mockHomepageContent = content;
-    return simulateDelay({ success: true });
-  },
-
-  getAnnouncements: (): Promise<Announcement[]> => {
-    return simulateDelay(mockAnnouncements);
-  },
-
-  saveAnnouncement: (announcement: Omit<Announcement, 'id' | 'date'> & { id?: string }): Promise<Announcement> => {
-    if (announcement.id) {
-        const index = mockAnnouncements.findIndex(a => a.id === announcement.id);
-        if (index > -1) {
-            mockAnnouncements[index] = { ...mockAnnouncements[index], ...announcement };
-            return simulateDelay(mockAnnouncements[index]);
-        }
-    }
-    const newAnnouncement: Announcement = {
-        id: `an${Date.now()}`,
-        date: new Date().toISOString(),
-        ...announcement
-    };
-    mockAnnouncements.unshift(newAnnouncement);
-    return simulateDelay(newAnnouncement);
-  },
-
-  deleteAnnouncement: (id: string): Promise<{ success: boolean }> => {
-    mockAnnouncements = mockAnnouncements.filter(a => a.id !== id);
-    return simulateDelay({ success: true });
-  },
-
-  getHelpArticles: (): Promise<HelpArticle[]> => {
-    return simulateDelay(mockHelpArticles);
-  },
-
-  saveHelpArticle: (article: Omit<HelpArticle, 'id' | 'lastUpdated'> & { id?: string }): Promise<HelpArticle> => {
-     if (article.id) {
-        const index = mockHelpArticles.findIndex(a => a.id === article.id);
-        if (index > -1) {
-            mockHelpArticles[index] = { ...mockHelpArticles[index], ...article, lastUpdated: new Date().toISOString() };
-            return simulateDelay(mockHelpArticles[index]);
-        }
-    }
-    const newArticle: HelpArticle = {
-        id: `ha${Date.now()}`,
-        lastUpdated: new Date().toISOString(),
-        ...article
-    };
-    mockHelpArticles.unshift(newArticle);
-    return simulateDelay(newArticle);
-  },
-  
-  deleteHelpArticle: (id: string): Promise<{ success: boolean }> => {
-    mockHelpArticles = mockHelpArticles.filter(a => a.id !== id);
-    return simulateDelay({ success: true });
-  },
-
-  // Admin Analytics API
-  getAnalyticsData: (): Promise<AnalyticsData> => {
-    return simulateDelay(mockAnalyticsData);
-  },
-
-  // Admin System Settings APIs
-  getSystemSettings: (): Promise<SystemSettingsData> => {
-      return simulateDelay(mockSystemSettings);
-  },
-
-  updateSystemSettings: (settings: Partial<SystemSettingsData>): Promise<{ success: boolean }> => {
-      if (settings.apiKeys) {
-          mockSystemSettings.apiKeys = settings.apiKeys;
-      }
-      if (settings.branding) {
-          mockSystemSettings.branding = settings.branding;
-      }
-      return simulateDelay({ success: true });
-  },
-
-  createBackup: (): Promise<Backup> => {
-      const newBackup: Backup = {
-          id: `bkp${Date.now()}`,
-          timestamp: new Date().toISOString(),
-          size: `${(15 + Math.random()).toFixed(1)} MB`
-      };
-      mockSystemSettings.backups.unshift(newBackup);
-      return simulateDelay(newBackup);
-  },
-
-  deleteBackup: (id: string): Promise<{ success: boolean }> => {
-      mockSystemSettings.backups = mockSystemSettings.backups.filter(b => b.id !== id);
-      return simulateDelay({ success: true });
-  }
+  deleteContentPage: (id: string): Promise<Result> =>
+    attempt(async () => {
+      await apiFetch(`/admin/content/${id}`, { method: 'DELETE' });
+      return 'Deleted.';
+    }, 'Could not delete this page.'),
 };

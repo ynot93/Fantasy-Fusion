@@ -12,6 +12,7 @@ class UserStatus(str, enum.Enum):
     suspended = "suspended"
 
 class LeagueStatus(str, enum.Enum):
-    open = "open"
-    ongoing = "ongoing"
-    completed = "completed"
+    open = "open"            # accepting members until its first gameweek's deadline
+    ongoing = "ongoing"      # locked; standings are being scored
+    completed = "completed"  # last gameweek final; ready to pay out (or already paid)
+    cancelled = "cancelled"  # never started (too few members); entry fees refunded

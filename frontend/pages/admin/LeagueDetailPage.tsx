@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { AdminLeague, Member, LeagueStatus } from '../../types';
+import { AdminLeague, Member, LEAGUE_STATUS_LABELS as statusLabels, LEAGUE_STATUS_COLORS as statusColors } from '../../types';
 import { fantasyApi } from '../../services/fantasyApi';
 import { TrophyIcon, UsersIcon, DollarSignIcon, StopCircleIcon, RefreshCwIcon, CheckCircleIcon } from '../../components/Icons';
 
@@ -11,24 +11,16 @@ const pageVariants = {
   out: { opacity: 0, y: -20 },
 };
 
-const statusLabels: Record<LeagueStatus, string> = {
-  open: 'Open',
-  ongoing: 'Ongoing',
-  completed: 'Completed',
+const PLACE_LABELS: Record<string, string> = {
+  first: '1st Place', second: '2nd Place', third: '3rd Place', fourth: '4th Place', fifth: '5th Place',
 };
-
-const statusColors: Record<LeagueStatus, string> = {
-  open: 'bg-green-500/20 text-green-300',
-  ongoing: 'bg-blue-500/20 text-blue-300',
-  completed: 'bg-slate-500/20 text-slate-400',
-};
+const PLACE_ORDER = ['first', 'second', 'third', 'fourth', 'fifth'];
 
 const LeagueDetailPage: React.FC = () => {
     const { leagueId } = useParams<{ leagueId: string }>();
     const navigate = useNavigate();
     const [league, setLeague] = useState<AdminLeague | null>(null);
     const [isLoading, setIsLoading] = useState(true);
-    const [selectedWinnerId, setSelectedWinnerId] = useState('');
     const [isPayingOut, setIsPayingOut] = useState(false);
 
     const fetchLeagueDetails = useCallback(async () => {
@@ -49,44 +41,38 @@ const LeagueDetailPage: React.FC = () => {
     }, [fetchLeagueDetails]);
 
     const handleCloseLeague = async () => {
-        if (!league || !window.confirm('Are you sure you want to close this league early? This will mark it as "Completed".')) return;
-        const result = await fantasyApi.updateLeagueStatus(league.id, 'completed');
-        if (result.success) {
-            alert('League closed successfully.');
-            fetchLeagueDetails();
-        } else {
-            alert('Failed to close league.');
-        }
+        if (!league) return;
+        const warning = league.status === 'open'
+            ? 'Cancel this league? It has not started, so every entry fee will be refunded in full.'
+            : 'End this league now? It will be completed on its current standings and can then be paid out.';
+        if (!window.confirm(warning)) return;
+        const result = await fantasyApi.closeLeague(league.id);
+        alert(result.message);
+        if (result.success) fetchLeagueDetails();
     };
 
     const handleRecalculatePoints = async () => {
-        if (!league || !window.confirm('Are you sure you want to recalculate points for all participants?')) return;
+        if (!league) return;
         const result = await fantasyApi.recalculateLeaguePoints(league.id);
-        if (result.success) {
-            alert('Recalculation triggered.');
-            fetchLeagueDetails();
-        } else {
-            alert('Failed to recalculate points.');
-        }
+        alert(result.message);
+        if (result.success) fetchLeagueDetails();
     };
 
     const handleApprovePayouts = async () => {
-        if (!league || !selectedWinnerId) return;
-        const winner = league.members.find(m => m.id === selectedWinnerId);
-        if (!window.confirm(`Pay out the full prize pool to ${winner?.name ?? 'this member'}?`)) return;
+        if (!league) return;
+        if (!window.confirm(`Pay out the prize pool of Ksh ${league.prizePool.toLocaleString()} to the winners shown in the leaderboard? This cannot be undone.`)) return;
         setIsPayingOut(true);
-        const result = await fantasyApi.approveLeaguePayout(league.id, selectedWinnerId);
+        const result = await fantasyApi.approveLeaguePayout(league.id);
         setIsPayingOut(false);
         alert(result.message);
-        if (result.success) {
-            fetchLeagueDetails();
-        }
+        if (result.success) fetchLeagueDetails();
     };
 
 
     if (isLoading || !league) {
         return <div className="text-center p-10">Loading league details...</div>;
     }
+    const isFinished = league.status === 'completed' || league.status === 'cancelled';
 
     return (
         <motion.div initial="initial" animate="in" exit="out" variants={pageVariants} transition={{ duration: 0.5 }}>
@@ -113,40 +99,42 @@ const LeagueDetailPage: React.FC = () => {
                     <div className="bg-brand-secondary/50 rounded-lg border border-brand-border p-6">
                         <h3 className="text-lg font-bold text-white mb-4">Admin Actions</h3>
                         <div className="space-y-3">
-                            <button onClick={handleCloseLeague} className="w-full flex items-center justify-center gap-2 bg-brand-secondary hover:bg-brand-dark transition-colors border border-brand-border text-white font-semibold py-2 px-4 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed" disabled={league.status === 'completed'}>
-                               <StopCircleIcon className="w-5 h-5" /> Close League Early
+                            <button onClick={handleCloseLeague} className="w-full flex items-center justify-center gap-2 bg-brand-secondary hover:bg-brand-dark transition-colors border border-brand-border text-white font-semibold py-2 px-4 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed" disabled={isFinished}>
+                               <StopCircleIcon className="w-5 h-5" /> {league.status === 'open' ? 'Cancel & Refund League' : 'End League Early'}
                             </button>
-                            <button onClick={handleRecalculatePoints} className="w-full flex items-center justify-center gap-2 bg-brand-secondary hover:bg-brand-dark transition-colors border border-brand-border text-white font-semibold py-2 px-4 rounded-lg">
-                               <RefreshCwIcon className="w-5 h-5" /> Recalculate Points
+                            <button onClick={handleRecalculatePoints} disabled={league.isSettled || league.status === 'cancelled'} className="w-full flex items-center justify-center gap-2 bg-brand-secondary hover:bg-brand-dark transition-colors border border-brand-border text-white font-semibold py-2 px-4 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed">
+                               <RefreshCwIcon className="w-5 h-5" /> Refresh Standings from FPL
                             </button>
-                            {league.status === 'completed' && (
+                            {league.status === 'completed' && !league.isSettled && (
                                 <div className="pt-2 border-t border-brand-border/50 space-y-2">
-                                    <label htmlFor="winnerSelect" className="block text-sm font-medium text-slate-300">Payout Winner</label>
-                                    <select
-                                        id="winnerSelect"
-                                        value={selectedWinnerId}
-                                        onChange={(e) => setSelectedWinnerId(e.target.value)}
-                                        className="block w-full bg-brand-dark border border-brand-border rounded-md shadow-sm py-2 px-3 text-white focus:outline-none focus:ring-brand-primary-accent focus:border-brand-primary-accent"
-                                    >
-                                        <option value="">Select a member…</option>
-                                        {league.members.map(m => (
-                                            <option key={m.id} value={m.id}>{m.name} ({m.points} pts)</option>
-                                        ))}
-                                    </select>
-                                    <button onClick={handleApprovePayouts} disabled={!selectedWinnerId || isPayingOut} className="w-full flex items-center justify-center gap-2 bg-green-600/80 hover:bg-green-700 transition-colors border border-green-500 text-white font-semibold py-2 px-4 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed">
-                                       <CheckCircleIcon className="w-5 h-5" /> {isPayingOut ? 'Processing…' : 'Pay Out Winner'}
+                                    <p className="text-sm text-slate-400">Winners are taken from the leaderboard and paid by the prize split below.</p>
+                                    <button onClick={handleApprovePayouts} disabled={isPayingOut} className="w-full flex items-center justify-center gap-2 bg-green-600/80 hover:bg-green-700 transition-colors border border-green-500 text-white font-semibold py-2 px-4 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed">
+                                       <CheckCircleIcon className="w-5 h-5" /> {isPayingOut ? 'Processing…' : 'Pay Out Winners'}
                                     </button>
                                 </div>
+                            )}
+                            {league.isSettled && (
+                                <p className="pt-2 border-t border-brand-border/50 text-sm text-slate-400">
+                                    {league.status === 'cancelled' ? 'Entry fees have been refunded.' : 'This league has been paid out.'}
+                                </p>
                             )}
                         </div>
                     </div>
                      <div className="bg-brand-secondary/50 rounded-lg border border-brand-border p-6">
                         <h3 className="text-lg font-bold text-white mb-4">Prize Distribution</h3>
                         <ul className="space-y-2 text-sm text-slate-300">
-                           <li className="flex justify-between"><span>1st Place (50%)</span> <span className="font-semibold text-white">Ksh {(league.prizePool * 0.5).toLocaleString()}</span></li>
-                           <li className="flex justify-between"><span>2nd Place (30%)</span> <span className="font-semibold text-white">Ksh {(league.prizePool * 0.3).toLocaleString()}</span></li>
-                           <li className="flex justify-between"><span>3rd Place (20%)</span> <span className="font-semibold text-white">Ksh {(league.prizePool * 0.2).toLocaleString()}</span></li>
+                           {PLACE_ORDER.filter(place => league.prizeScheme[place] > 0).map(place => (
+                               <li key={place} className="flex justify-between">
+                                   <span>{PLACE_LABELS[place]} ({league.prizeScheme[place]}%)</span>
+                                   <span className="font-semibold text-white">Ksh {Math.floor(league.prizePool * league.prizeScheme[place] / 100).toLocaleString()}</span>
+                               </li>
+                           ))}
+                           <li className="flex justify-between pt-2 border-t border-brand-border/50"><span>Platform fee collected</span> <span className="font-semibold text-white">Ksh {league.houseCut.toLocaleString()}</span></li>
                         </ul>
+                        <p className="mt-3 text-xs text-slate-500">
+                            {league.startEvent && league.endEvent ? `Scored over gameweeks ${league.startEvent}–${league.endEvent}. ` : ''}
+                            Tied members share the prizes for the places they occupy.
+                        </p>
                     </div>
                 </div>
             </div>
@@ -188,7 +176,7 @@ const LeaderboardTable: React.FC<{ members: Member[] }> = ({ members }) => (
                     exit={{ opacity: 0 }}
                     transition={{ delay: index * 0.05 }}
                 >
-                    <td className="whitespace-nowrap py-4 pl-4 pr-3 text-sm font-medium text-white sm:pl-6">{index + 1}</td>
+                    <td className="whitespace-nowrap py-4 pl-4 pr-3 text-sm font-medium text-white sm:pl-6">{member.rank ?? '—'}</td>
                     <td className="whitespace-nowrap px-3 py-4 text-sm text-slate-200">{member.name}</td>
                     <td className="whitespace-nowrap px-3 py-4 text-sm text-slate-400">{member.teamName}</td>
                     <td className="whitespace-nowrap px-3 py-4 text-sm font-bold text-white text-right">{member.points}</td>

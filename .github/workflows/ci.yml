@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main, development]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Placeholder settings so the app can import. Nothing here is a real credential,
+# and no test talks to M-Pesa (the suite swaps in a fake provider).
+env:
+  JWT_SECRET_KEY: ci-only-not-a-real-secret-0123456789abcdef
+  ALGORITHM: HS256
+  ACCESS_TOKEN_EXPIRE_MINUTES: "15"
+  REFRESH_TOKEN_EXPIRE_DAYS: "7"
+  MPESA_CONSUMER_KEY: ci
+  MPESA_CONSUMER_SECRET: ci
+  MPESA_SHORTCODE: "174379"
+  MPESA_PASSKEY: ci
+  INITIATOR_NAME: ci
+  SECURITY_CREDENTIAL: ci
+  BACKEND_URL: http://localhost:8000
+  ENABLE_SCHEDULER: "false"
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql+asyncpg://ci:ci@localhost:5432/ci
+      SYNC_DATABASE_URL: postgresql+psycopg2://ci:ci@localhost:5432/ci
+      TEST_POSTGRES_URL: postgresql+asyncpg://ci:ci@localhost:5432/ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - name: Lint
+        run: ruff check app
+      - name: Build the schema from an empty database
+        run: alembic upgrade head
+      - name: Migrations match the models
+        run: alembic check
+      - name: Tests (includes the Postgres row-locking tests)
+        run: pytest -q
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - name: Type-check
+        run: npx tsc --noEmit
+      - name: Build
+        run: npm run build
+        env:
+          VITE_API_BASE_URL: http://localhost:8000
+      - name: No third-party scripts in the page
+        run: "! grep -E '<script[^>]+src=\"https?://' dist/index.html"
+      - name: Dependency audit
+        run: npm audit --omit=dev --audit-level=high

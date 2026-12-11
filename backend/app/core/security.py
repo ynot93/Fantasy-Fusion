@@ -1,30 +1,39 @@
-from fastapi import Request
-from passlib.context import CryptContext
 from jose import JWTError, jwt
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from app.core.config import settings
-import base64, hashlib, hmac, httpx, stripe
+import hashlib, hmac
+import bcrypt
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-stripe.api_key = settings.STRIPE_SECRET_KEY
+# Passwords are hashed with bcrypt directly (passlib, used previously, is
+# unmaintained). The stored format is unchanged ($2b$...), so existing hashes
+# keep verifying.
 
 def get_password_hash(password: str) -> str:
-    return pwd_context.hash(password)
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("ascii")
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return pwd_context.verify(plain_password, hashed_password)
+    try:
+        return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("ascii"))
+    except ValueError:
+        # Malformed stored hash, or a password longer than bcrypt's 72-byte limit
+        return False
 
 def create_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
     to_encode = data.copy()
     to_encode["exp"] = datetime.now(timezone.utc) + expires_delta
     return jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.ALGORITHM)
 
+# Every bearer token carries a `type`. Only "access" tokens authenticate API
+# calls; a "refresh" token can only be exchanged at POST /auth/refresh.
+ACCESS_TOKEN_TYPE = "access"
+REFRESH_TOKEN_TYPE = "refresh"
+
 def create_access_token(data: dict):
-    return create_token(data, timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES))
+    return create_token({**data, "type": ACCESS_TOKEN_TYPE}, timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES))
 
 def create_refresh_token(data: dict):
-    return create_token(data, timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS))
+    return create_token({**data, "type": REFRESH_TOKEN_TYPE}, timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS))
 
 def decode_token(token: str):
     return jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.ALGORITHM])
@@ -71,26 +80,38 @@ def read_password_reset_token(token: str) -> tuple[int, str] | None:
 def password_fingerprint_matches(hashed_password: str, fingerprint: str) -> bool:
     return hmac.compare_digest(_password_fingerprint(hashed_password), fingerprint)
 
-async def get_mpesa_access_token():
-    consumer_key = settings.MPESA_CONSUMER_KEY
-    consumer_secret = settings.MPESA_CONSUMER_SECRET
-    
-    auth_string = f"{consumer_key}:{consumer_secret}"
-    encoded_auth_string = base64.b64encode(auth_string.encode()).decode()
-    
-    url = "https://sandbox.safaricom.co.ke/oauth/v1/generate?grant_type=client_credentials"
-    headers = {"Authorization": f"Basic {encoded_auth_string}"}
-    
-    async with httpx.AsyncClient() as client:
-        response = await client.get(url, headers=headers)
-        response.raise_for_status()
-        return response.json()["access_token"]
 
-def stk_password(shortcode: str, passkey: str, timestamp: str) -> str:
-    raw = f"{shortcode}{passkey}{timestamp}".encode()
-    return base64.b64encode(raw).decode()
+# --- Email verification tokens ---
+# Same idea as reset tokens: a separate derived key, so these can never be used
+# as bearer tokens. The token is bound to the address it was sent to, so it
+# stops working if the account's email changes.
+_VERIFY_PURPOSE = "email_verify"
 
-# --- Utility to get the raw request body for webhook verification ---
-async def get_body(request: Request) -> bytes:
-    """Helper to get the raw request body."""
-    return await request.body()
+
+def _verify_signing_key() -> str:
+    return f"{settings.JWT_SECRET_KEY}:{_VERIFY_PURPOSE}"
+
+
+def create_email_verification_token(user_id: int, email: str) -> str:
+    claims = {
+        "sub": str(user_id),
+        "purpose": _VERIFY_PURPOSE,
+        "email": email,
+        "exp": datetime.now(timezone.utc) + timedelta(hours=settings.EMAIL_VERIFICATION_EXPIRE_HOURS),
+    }
+    return jwt.encode(claims, _verify_signing_key(), algorithm=settings.ALGORITHM)
+
+
+def read_email_verification_token(token: str) -> tuple[int, str] | None:
+    """Returns (user_id, email) for a valid, unexpired verification token, else None."""
+    try:
+        payload = jwt.decode(token, _verify_signing_key(), algorithms=[settings.ALGORITHM])
+        if payload.get("purpose") != _VERIFY_PURPOSE:
+            return None
+        return int(payload["sub"]), payload["email"]
+    except (JWTError, KeyError, TypeError, ValueError):
+        return None
+
+
+def constant_time_equals(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode(), b.encode())

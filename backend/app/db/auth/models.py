@@ -1,5 +1,5 @@
 from __future__ import annotations
-from sqlalchemy import Integer, String, Boolean, DateTime, Enum, func
+from sqlalchemy import Integer, String, Boolean, DateTime, Enum, Index, func, text
 from sqlalchemy.orm import relationship, Mapped, mapped_column
 from app.db.leagues.models import league_members
 from app.db.database import Base
@@ -16,6 +16,10 @@ class User(Base):
     role: Mapped[Role] = mapped_column(Enum(Role), default=Role.user, nullable=False)
     status: Mapped[UserStatus] = mapped_column(Enum(UserStatus), default=UserStatus.active, nullable=False)
     is_locked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    email_verified: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"), nullable=False)
+    # Embedded in every token as `ver`. Bumping it (password reset, suspend,
+    # lock) invalidates every token issued before.
+    token_version: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
 
     kyc_level: Mapped[int] = mapped_column(Integer, default=0)  # optional
     last_login_at: Mapped[DateTime | None] = mapped_column(DateTime(timezone=True))
@@ -27,6 +31,18 @@ class User(Base):
 
     # Linked FPL team. Null until the user links one; fpl_verified flips once
     # they've proven ownership by joining the verification league on FPL.
-    fpl_manager_id: Mapped[int | None] = mapped_column(Integer, unique=True, index=True, nullable=True)
+    # Only a *verified* link is exclusive (see __table_args__): linking is by
+    # public manager ID, so an unverified claim must not block the real owner.
+    fpl_manager_id: Mapped[int | None] = mapped_column(Integer, index=True, nullable=True)
     fpl_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     fpl_verified_at: Mapped[DateTime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        Index(
+            "uq_users_fpl_manager_id_verified",
+            "fpl_manager_id",
+            unique=True,
+            postgresql_where=text("fpl_verified"),
+            sqlite_where=text("fpl_verified"),
+        ),
+    )

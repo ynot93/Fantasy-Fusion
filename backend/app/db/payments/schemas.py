@@ -1,6 +1,10 @@
-from pydantic import BaseModel, Field, ConfigDict, conint
-from typing import Literal, Optional, Annotated
+from pydantic import BaseModel, Field, ConfigDict
+from typing import Optional, Annotated
 from datetime import datetime
+
+# Money is KES in cents, moved through M-Pesa only - so requests carry an
+# amount and nothing else to choose. Unknown fields (older clients still send
+# `currency`/`provider`/`destination`) are ignored.
 
 class WalletResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -9,31 +13,19 @@ class WalletResponse(BaseModel):
 
 class DepositRequest(BaseModel):
     amount_cents: Annotated[int, Field(gt=0)]
-    currency: str
-    provider: Literal["MPESA", "STRIPE"]
-    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+    idempotency_key: Optional[str] = Field(default=None, min_length=8, max_length=40)
 
 class WithdrawRequest(BaseModel):
     amount_cents: Annotated[int, Field(gt=0)]
-    destination: str  # mpesa phone | last4/pm_xxx, depending on provider
-    provider: Literal["MPESA", "STRIPE"]
-    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+    idempotency_key: Optional[str] = Field(default=None, min_length=8, max_length=40)
 
 class DepositInitResponse(BaseModel):
     transaction_id: int
     status: str  # "PENDING"
-    provider_client_secret: str | None = None 
 
-class JoinLeagueRequest(BaseModel):
-    code: str
-
-class LeagueContributionRequest(BaseModel):
-    league_id: int
-    amount_cents: Annotated[int, Field(gt=0)]
-
-class PayoutRequest(BaseModel):
-    league_id: int
-    winner_user_id: int
+class WithdrawResponse(BaseModel):
+    transaction_id: int
+    status: str  # "PENDING" | "AWAITING_APPROVAL"
 
 class TransactionResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
