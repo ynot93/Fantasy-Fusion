@@ -24,7 +24,7 @@ const ResponsibleGaming: React.FC = () => {
         <section>
           <h2 className="text-2xl font-semibold text-white mb-3">Our Commitment</h2>
           <p>
-            FPL Nexus Leagues is committed to providing a fun and entertaining fantasy sports experience while promoting a safe and responsible gaming environment. We want our users to play within their means and for the right reasons.
+            Fantasy Fusion is committed to providing a fun and entertaining fantasy sports experience while promoting a safe and responsible gaming environment. We want our users to play within their means and for the right reasons.
           </p>
         </section>
 

@@ -455,7 +455,7 @@ const HomePageView: React.FC = () => {
     },
     {
       q: 'Is this app affiliated with the official Fantasy Premier League?',
-      a: 'No, FPL Nexus is a third-party application and is not affiliated with the official Fantasy Premier League (FPL).'
+      a: 'No, Fantasy Fusion is a third-party application and is not affiliated with the official Fantasy Premier League (FPL).'
     },
     {
       q: 'How are payouts processed?',

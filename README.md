@@ -222,7 +222,7 @@ Every setting is documented inline in the committed example files — read those
 
 Settings that most often cause confusion:
 
-- **`ENVIRONMENT`** — `development` (default), `staging` or `production`. Outside development the API **refuses to start** unless `JWT_SECRET_KEY` is ≥ 32 characters, `MPESA_CALLBACK_SECRET` is set, `SMTP_HOST` is set, `ALLOWED_HOSTS` lists real hostnames and `SQL_ECHO` is off.
+- **`ENVIRONMENT`** — `development` (default), `staging` or `production`. Outside development the API **refuses to start** unless `JWT_SECRET_KEY` is ≥ 32 characters, `MPESA_CALLBACK_SECRET` is set, `SMTP_HOST` is set, `ALLOWED_HOSTS` lists real hostnames, `SQL_ECHO` is off, and `BACKEND_URL`, `FRONTEND_URL` and `CORS_ORIGINS` are not localhost. `production` additionally requires https URLs, `MPESA_ENV=live`, `TRUSTED_PROXY_COUNT` ≥ 1 and the FPL verification league.
 - **`BACKEND_URL`** — the API's public URL. M-Pesa callback URLs are built from it, so for local M-Pesa testing it must be a tunnel (ngrok etc.).
 - **`MPESA_CALLBACK_SECRET`** — without it every M-Pesa callback is rejected and no deposit is ever credited.
 - **`CORS_ORIGINS`** — must include the origin the frontend runs on.
@@ -231,7 +231,7 @@ Settings that most often cause confusion:
 
 ## Authentication model
 
-Accounts are local: `POST /auth/signup` / `POST /auth/login` with `{email, password}` (bcrypt-hashed, 8–72 chars).
+Accounts are local: `POST /auth/signup` with `{email, password, accept_terms: true}` and `POST /auth/login` with `{email, password}` (bcrypt-hashed, 8–72 chars). `accept_terms` is the signup checkbox (18 or older, accepts the Terms and Privacy Policy); signup is refused without it, and its time is stored as `users.terms_accepted_at`.
 
 **Tokens.** Login returns a short-lived **access token** and a longer-lived **refresh token**. They are different types: only an access token authenticates API calls; a refresh token can only be exchanged at `POST /auth/refresh` for a new pair. The frontend does this automatically on a 401. Every token embeds the account's `token_version`; resetting the password, or an admin suspending or locking the account, bumps it and **all existing sessions stop working immediately**.
 
@@ -265,7 +265,7 @@ All money is KES, stored as integer **cents**. The only provider is M-Pesa, and 
 
 **Deposit** (`POST /payments/wallet/deposit {amount_cents}`): requires a confirmed email and an M-Pesa number on the profile. The API records a `PENDING` transaction and sends an STK push to that number. Nothing is credited yet. When Safaricom calls back, the API checks the callback's secret, checks the amount matches, **asks Daraja itself to confirm the payment**, and only then credits the wallet — exactly once, however many times the callback arrives. If the callback never comes, the scheduler asks Daraja about pending deposits every 10 minutes and settles or (after 24h) expires them.
 
-**Withdrawal** (`POST /payments/wallet/withdraw {amount_cents}`): the money is **always sent to the phone number on the user's own profile**; a number in the request is ignored. The amount is taken from the wallet and committed *before* M-Pesa is called, so a crash can strand a held withdrawal but never pay one twice. Limits: `WITHDRAW_DAILY_LIMIT_CENTS` per rolling 24 hours, and anything above `WITHDRAW_APPROVAL_THRESHOLD_CENTS` is held as `AWAITING_APPROVAL` until an admin approves or rejects it. A failed withdrawal is refunded once.
+**Withdrawal** (`POST /payments/wallet/withdraw {amount_cents}`): the money is **always sent to the phone number on the user's own profile**; a number in the request is ignored. The amount is taken from the wallet and committed *before* M-Pesa is called, so a crash can strand a held withdrawal but never pay one twice. Limits: `WITHDRAW_DAILY_LIMIT_CENTS` per rolling 24 hours, and anything above `WITHDRAW_APPROVAL_THRESHOLD_CENTS` is held as `AWAITING_APPROVAL` until an admin approves or rejects it. A failed withdrawal is refunded once. If M-Pesa times out, or no result arrives within 30 minutes, the withdrawal stays `PENDING` and a `super_admin` settles it by hand after checking the M-Pesa statement (`/settle`, as paid or refunded).
 
 **Callbacks** are `POST /mpesa/stk-callback/{secret}`, `/mpesa/b2c/result/{secret}` and `/mpesa/b2c/timeout/{secret}`. The secret is `MPESA_CALLBACK_SECRET`; the API builds these URLs itself from `BACKEND_URL` and hands them to Daraja with each request. A wrong or missing secret gets a 404. `MPESA_CALLBACK_ALLOWED_IPS` can additionally restrict the source address.
 
@@ -283,7 +283,7 @@ A league is scored over a range of FPL gameweeks (`start_event`…`end_event`; d
 | `cancelled` | Never started; fees refunded | Fewer than 2 members at the deadline, or an admin cancels it while open |
 
 - **Joining charges the entry fee.** Creating or joining a league with a fee moves the fee from wallet to pot and adds the membership in one transaction — nobody is a member without paying. `HOUSE_CUT_BPS` (default 10%) of each fee goes to the platform.
-- **Standings** are each member's FPL points over the league's gameweeks, net of transfer hits, stored in `league_standings`. Ties share a rank.
+- **Standings** are each member's FPL points over the league's gameweeks, net of transfer hits, stored in `league_standings`. Ties share a rank. A member is scored with the FPL team they **joined with** (`league_members.fpl_manager_id`); re-linking another team later changes nothing for that league. A team FPL no longer has (deleted) scores 0 from then on, so it can't stop the league completing.
 - **Payout** (`POST /admin/leagues/{id}/payouts`) takes no input: winners and amounts come from the stored standings and the league's `prize_scheme`. Tied members share the prizes for the places they occupy; unfilled places and rounding remainders go to the winner(s); the amounts always sum to the pot. A league pays out once.
 - **Cancellation** refunds every entry fee in full, including the platform's share.
 
@@ -305,7 +305,7 @@ Base URL: `http://127.0.0.1:8000` (local). The interactive docs at `/docs` are t
 ### Auth
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/auth/signup` | *public*. `{email, password}` → tokens + user. Sends a confirmation email. |
+| POST | `/auth/signup` | *public*. `{email, password, accept_terms}` → tokens + user. `accept_terms` must be `true`. Sends a confirmation email. |
 | POST | `/auth/login` | *public*. `{email, password}` → tokens + user. |
 | POST | `/auth/refresh` | *public*. `{refresh_token}` → new tokens. |
 | POST | `/auth/password-reset/request` | *public*. `{email}` → always 202. |
@@ -365,6 +365,7 @@ Base URL: `http://127.0.0.1:8000` (local). The interactive docs at `/docs` are t
 | GET | `/admin/transactions/summary` | Platform totals, for reconciliation. |
 | POST | `/admin/transactions/withdrawals/{id}/approve` | Release a held withdrawal. |
 | POST | `/admin/transactions/withdrawals/{id}/reject` | `{reason}`. Refunds the user. |
+| POST | `/admin/transactions/withdrawals/{id}/settle` | **super_admin**. `{outcome: "paid"\|"refunded", note}`. Closes a withdrawal that timed out or has had no result for 30 minutes. Check M-Pesa first. |
 | GET / POST | `/admin/content` | List / create CMS pages. |
 | PATCH / DELETE | `/admin/content/{id}` | Edit / delete. |
 | GET / PATCH | `/admin/settings` | Key/value settings (PATCH is **super_admin**). |

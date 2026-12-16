@@ -2,7 +2,7 @@
 
 What is done, what has only been proven in tests, and what still stands between this codebase and taking real money from the public. `README.md` describes how the system works; this file is only about what is left.
 
-Last full update: 2026-11-16, after the security and payments rebuild.
+Last full update: 2026-12-16, after the security and payments rebuild and the pre-launch code review.
 
 ## Where things stand
 
@@ -27,6 +27,12 @@ It is **not ready for real money**. Three things have never touched the real wor
 | Platform | Security headers, Host allow-list, docs off in production, config validation outside development, SQL logging off. |
 | Frontend | Tailwind compiled at build time, no third-party scripts, token refresh, accessible modal, mock pages removed. |
 | Infrastructure | Dockerfiles, local compose stack, CI (lint, migrations from empty, drift check, tests incl. Postgres, frontend build, audit). |
+| League integrity | Each member is scored with the FPL team they joined with; re-linking mid-league changes nothing. A deleted FPL team scores 0 and no longer blocks completion. |
+| Client IPs | The container no longer lets uvicorn take the client address from `X-Forwarded-For`; only `TRUSTED_PROXY_COUNT` decides, so rate limits and the M-Pesa IP allow-list can't be spoofed. |
+| Config guard | Outside development the API refuses localhost URLs; production also requires https, `MPESA_ENV=live`, `TRUSTED_PROXY_COUNT` ≥ 1 and the FPL verification league. |
+| Stuck withdrawals | A `super_admin` settles a timed-out (or 30-minute silent) withdrawal as paid or refunded from the Transactions page, audited, after checking M-Pesa. |
+| Signup consent | Signup requires ticking "18 or older and accept the Terms"; the time is stored in `users.terms_accepted_at`. |
+| Branding | "Fantasy Fusion" everywhere in the UI. |
 
 ## 1. M-Pesa against real Daraja — not yet done
 
@@ -37,7 +43,7 @@ Everything M-Pesa is written to Safaricom's documented API and tested against a 
 - [ ] Run a sandbox B2C withdrawal end to end, including a deliberately failed one (refund) and the timeout callback.
 - [ ] Confirm Safaricom's callback source IPs and set `MPESA_CALLBACK_ALLOWED_IPS`.
 - [ ] Go-live with Safaricom: production shortcode, passkey, B2C initiator and security credential; `MPESA_ENV=live`.
-- [ ] Decide what an admin does with a withdrawal flagged "provider timed out" (today it stays `PENDING` with a note; there is no button to settle it either way).
+- [x] Decide what an admin does with a withdrawal flagged "provider timed out": a `super_admin` checks the M-Pesa statement and settles it as paid or refunded.
 
 ## 2. A real gameweek — not yet done
 
@@ -45,7 +51,8 @@ The league engine is tested against a simulated calendar and simulated scores.
 
 - [ ] Run a free league through at least one real gameweek: lock at the deadline, standings appear, completion once FPL finalises bonus points.
 - [ ] Confirm `points − event_transfers_cost` from `/entry/{id}/history/` matches what FPL shows as a manager's net gameweek score.
-- [ ] Decide the rule for chips, and for a member whose FPL team is deleted mid-league (today they score 0 from then on).
+- [ ] Decide the rule for chips (today chip points count like any other points).
+- [x] A member whose FPL team is deleted mid-league scores 0 from then on, and the league still completes.
 - [ ] Watch FPL request volume with real league sizes: a sync makes one uncached request per member per run.
 
 ## 3. Production operations — not started
@@ -62,7 +69,7 @@ The league engine is tested against a simulated calendar and simulated scores.
 
 - [ ] Licensing advice for paid-entry fantasy sports in Kenya (BCLB and related), and tax treatment of winnings and of the platform fee. Nothing here substitutes for counsel.
 - [ ] Real Terms of Service, Privacy Policy and Responsible Gaming text. The current pages are placeholders.
-- [ ] Age verification and KYC before payout. `users.kyc_level` exists and is not enforced anywhere.
+- [ ] Age verification and KYC before payout. Signup now records a self-declared 18+ (`users.terms_accepted_at`, null for older accounts); that is not verification. `users.kyc_level` exists and is not enforced anywhere.
 - [ ] Responsible-gaming controls enforced by the server: deposit limits, cool-off, self-exclusion.
 - [ ] Data-protection duties (Kenya Data Protection Act): retention, export and deletion of personal data. There is no account-deletion flow.
 
@@ -76,8 +83,9 @@ Smaller than the above, but real:
 - **`HOUSE_FEE` transactions are not written.** The platform's cut is tracked per league in `league_pots.house_cents`, not as ledger rows.
 - **Phone numbers are not verified** beyond format. A deposit prompt goes to whatever number the user saves (rate-limited).
 - **Admin CMS is generic** (title, slug, body). Nothing in the user-facing app displays those pages yet.
-- **Stuck withdrawals are not reconciled automatically.** Pending deposits are re-checked with Daraja every 10 minutes; a withdrawal whose result callback never arrives stays `PENDING` until someone looks.
-- **Branding is inconsistent**: the UI says "FPL Nexus", the repo and emails say "Fantasy Fusion".
+- **Stuck withdrawals are not reconciled automatically.** Pending deposits are re-checked with Daraja every 10 minutes. A withdrawal whose result never arrives stays `PENDING` until a `super_admin` settles it by hand; Daraja's Transaction Status API could automate that check.
+- **Support address** `support@fantasyfusion.com` is shown in the footer; confirm the domain is ours and the mailbox exists.
+- **Mobile app signups** must send `accept_terms: true`; an older build that doesn't is refused (use `APP_MIN_VERSION_*` to force an update).
 
 ## 6. Launch checklist
 

@@ -141,7 +141,7 @@ async def db_session_fixture():
 async def _signup_linked_verified(client, db_session, email, manager_id, role=Role.user):
     """Sign up through the real endpoint, then link + verify an FPL team directly
     in the DB, so tests outside test_fpl.py start from a fully onboarded user."""
-    resp = await client.post("/auth/signup", json={"email": email, "password": "correct-horse-1"})
+    resp = await client.post("/auth/signup", json={"email": email, "password": "correct-horse-1", "accept_terms": True})
     assert resp.status_code == 201, resp.text
     user = (
         await db_session.execute(select(auth_models.User).where(auth_models.User.email == email))

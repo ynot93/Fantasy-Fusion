@@ -12,7 +12,7 @@ PASSWORD = "correct-horse-1"
 
 
 async def _signup(client, email):
-    resp = await client.post("/auth/signup", json={"email": email, "password": PASSWORD})
+    resp = await client.post("/auth/signup", json={"email": email, "password": PASSWORD, "accept_terms": True})
     assert resp.status_code == 201, resp.text
     return resp.json()
 
@@ -130,7 +130,7 @@ async def test_email_verification_flow(client, sent_emails):
 async def test_signup_is_rate_limited_per_address(client):
     for i in range(10):
         await _signup(client, f"bulk{i}@test.com")
-    resp = await client.post("/auth/signup", json={"email": "bulk-last@test.com", "password": PASSWORD})
+    resp = await client.post("/auth/signup", json={"email": "bulk-last@test.com", "password": PASSWORD, "accept_terms": True})
     assert resp.status_code == 429
 
 
@@ -213,20 +213,51 @@ async def test_security_headers_are_set(client):
     assert resp.headers["cache-control"] == "no-store"
 
 
-def test_production_refuses_weak_configuration():
-    base = dict(
-        DATABASE_URL="x", SYNC_DATABASE_URL="x", ALGORITHM="HS256",
-        ACCESS_TOKEN_EXPIRE_MINUTES=15, REFRESH_TOKEN_EXPIRE_DAYS=7,
-        MPESA_CONSUMER_KEY="k", MPESA_CONSUMER_SECRET="s", MPESA_SHORTCODE="1", MPESA_PASSKEY="p",
-        INITIATOR_NAME="i", SECURITY_CREDENTIAL="c", BACKEND_URL="https://api.example.com",
-    )
-    with pytest.raises(ValueError):
-        Settings(_env_file=None, ENVIRONMENT="production", JWT_SECRET_KEY="short", **base)
-    good = Settings(
-        _env_file=None, ENVIRONMENT="production", JWT_SECRET_KEY="j" * 40, MPESA_CALLBACK_SECRET="c" * 32,
-        ALLOWED_HOSTS=["api.example.com"], SMTP_HOST="smtp.example.com", **base,
-    )
-    assert good.SQL_ECHO is False
+_SETTINGS_BASE = dict(
+    DATABASE_URL="x", SYNC_DATABASE_URL="x", ALGORITHM="HS256",
+    ACCESS_TOKEN_EXPIRE_MINUTES=15, REFRESH_TOKEN_EXPIRE_DAYS=7,
+    MPESA_CONSUMER_KEY="k", MPESA_CONSUMER_SECRET="s", MPESA_SHORTCODE="1", MPESA_PASSKEY="p",
+    INITIATOR_NAME="i", SECURITY_CREDENTIAL="c",
+)
+_GOOD_PRODUCTION = dict(
+    _SETTINGS_BASE, ENVIRONMENT="production", JWT_SECRET_KEY="j" * 40, MPESA_CALLBACK_SECRET="c" * 32,
+    ALLOWED_HOSTS=["api.example.com"], SMTP_HOST="smtp.example.com",
+    BACKEND_URL="https://api.example.com", FRONTEND_URL="https://example.com", CORS_ORIGINS=["https://example.com"],
+    MPESA_ENV="live", TRUSTED_PROXY_COUNT=1, FPL_VERIFICATION_LEAGUE_ID=123, FPL_VERIFICATION_LEAGUE_CODE="abc",
+)
+
+
+def test_production_accepts_a_complete_configuration():
+    assert Settings(_env_file=None, **_GOOD_PRODUCTION).SQL_ECHO is False
+
+
+@pytest.mark.parametrize("override, complaint", [
+    ({"JWT_SECRET_KEY": "short"}, "JWT_SECRET_KEY"),
+    ({"MPESA_CALLBACK_SECRET": None}, "MPESA_CALLBACK_SECRET"),
+    ({"ALLOWED_HOSTS": ["*"]}, "ALLOWED_HOSTS"),
+    ({"SMTP_HOST": None}, "SMTP_HOST"),
+    ({"FRONTEND_URL": "http://localhost:3000"}, "FRONTEND_URL"),
+    ({"BACKEND_URL": "http://127.0.0.1:8000"}, "BACKEND_URL"),
+    ({"CORS_ORIGINS": ["https://example.com", "http://localhost:3000"]}, "CORS_ORIGINS"),
+    ({"BACKEND_URL": "http://api.example.com"}, "BACKEND_URL must use https"),
+    ({"MPESA_ENV": "sandbox"}, "MPESA_ENV"),
+    ({"TRUSTED_PROXY_COUNT": 0}, "TRUSTED_PROXY_COUNT"),
+    ({"FPL_VERIFICATION_LEAGUE_ID": None}, "FPL_VERIFICATION_LEAGUE_ID"),
+])
+def test_production_refuses_weak_configuration(override, complaint):
+    with pytest.raises(ValueError, match=complaint):
+        Settings(_env_file=None, **{**_GOOD_PRODUCTION, **override})
+
+
+def test_staging_may_use_sandbox_mpesa_but_not_localhost():
+    staging = {**_GOOD_PRODUCTION, "ENVIRONMENT": "staging", "MPESA_ENV": "sandbox", "TRUSTED_PROXY_COUNT": 0}
+    assert Settings(_env_file=None, **staging).MPESA_ENV == "sandbox"
+    with pytest.raises(ValueError, match="FRONTEND_URL"):
+        Settings(_env_file=None, **{**staging, "FRONTEND_URL": "http://localhost:3000"})
+
+
+def test_development_allows_local_defaults():
+    Settings(_env_file=None, **_SETTINGS_BASE, JWT_SECRET_KEY="dev", BACKEND_URL="http://localhost:8000")
 
 
 # ---------------------------------------------------------------- mobile app config

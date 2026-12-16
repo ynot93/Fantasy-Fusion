@@ -55,7 +55,7 @@ const Login: React.FC = () => {
       <div className="text-center mb-10">
         <NavLink to="/" className="flex justify-center items-center mb-4">
           <TrophyIcon className="h-10 w-10 text-brand-primary-accent" />
-          <h1 className="ml-3 text-3xl font-bold text-white">FPL Nexus</h1>
+          <h1 className="ml-3 text-3xl font-bold text-white">Fantasy Fusion</h1>
         </NavLink>
         <h2 className="text-2xl font-bold tracking-tight text-white">
           Log in to your account

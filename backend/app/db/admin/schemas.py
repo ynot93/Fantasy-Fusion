@@ -1,6 +1,6 @@
 # app/db/admin/schemas.py
 from pydantic import BaseModel, EmailStr, ConfigDict, Field, field_validator
-from typing import Optional, List, Dict, Annotated
+from typing import Optional, List, Dict, Annotated, Literal
 from datetime import datetime
 from app.db.admin.enums import Role, UserStatus, LeagueStatus
 from app.db.leagues.schemas import LeagueMemberResponse
@@ -134,6 +134,11 @@ class AdminTransaction(BaseModel):
 
 class AdminRejectWithdrawal(BaseModel):
     reason: str = Field(min_length=5, max_length=200)
+
+class AdminSettleWithdrawal(BaseModel):
+    """What the admin found on M-Pesa for a withdrawal whose result never came."""
+    outcome: Literal["paid", "refunded"]
+    note: str = Field(min_length=5, max_length=200)
 
 class AdminFinanceSummary(BaseModel):
     deposits_cents: int

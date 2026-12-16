@@ -11,7 +11,11 @@ const MIN_PASSWORD_LENGTH = 8;
 const describeError = (err: unknown): string => {
   if (err instanceof ApiError) {
     if (typeof err.detail === 'string') return err.detail;
-    if (err.status === 422) return 'Check your email address and use a password of 8 to 72 characters.';
+    if (err.status === 422) {
+      const msg = Array.isArray(err.detail) ? err.detail[0]?.msg : undefined;
+      if (typeof msg === 'string' && msg.includes('18 or older')) return msg.replace(/^Value error, /, '');
+      return 'Check your email address and use a password of 8 to 72 characters.';
+    }
   }
   return 'Something went wrong. Please try again.';
 };
@@ -25,6 +29,7 @@ const Signup: React.FC = () => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [acceptTerms, setAcceptTerms] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -39,9 +44,13 @@ const Signup: React.FC = () => {
       setError('Passwords do not match.');
       return;
     }
+    if (!acceptTerms) {
+      setError('You must be 18 or older and accept the Terms of Service to create an account.');
+      return;
+    }
     setIsSubmitting(true);
     try {
-      await signup(email, password);
+      await signup(email, password, acceptTerms);
       navigate('/link-fpl');
     } catch (err) {
       setError(describeError(err));
@@ -70,7 +79,7 @@ const Signup: React.FC = () => {
       <div className="text-center mb-10">
         <NavLink to="/" className="flex justify-center items-center mb-4">
           <TrophyIcon className="h-10 w-10 text-brand-primary-accent" />
-          <h1 className="ml-3 text-3xl font-bold text-white">FPL Nexus</h1>
+          <h1 className="ml-3 text-3xl font-bold text-white">Fantasy Fusion</h1>
         </NavLink>
         <h2 className="text-2xl font-bold tracking-tight text-white">
           Create your account
@@ -136,6 +145,23 @@ const Signup: React.FC = () => {
               placeholder="••••••••"
               className={inputClass}
             />
+          </div>
+          <div className="flex items-start gap-3">
+            <input
+              id="accept-terms"
+              name="accept-terms"
+              type="checkbox"
+              required
+              checked={acceptTerms}
+              onChange={(e) => setAcceptTerms(e.target.checked)}
+              className="mt-1 h-4 w-4 rounded border-brand-border bg-brand-dark text-brand-primary-accent focus:ring-brand-primary-accent"
+            />
+            <label htmlFor="accept-terms" className="text-sm text-slate-300">
+              I am 18 or older and I accept the{' '}
+              <NavLink to="/terms" className="font-medium text-brand-primary-accent hover:underline">Terms of Service</NavLink>{' '}
+              and{' '}
+              <NavLink to="/privacy" className="font-medium text-brand-primary-accent hover:underline">Privacy Policy</NavLink>.
+            </label>
           </div>
 
           <motion.button

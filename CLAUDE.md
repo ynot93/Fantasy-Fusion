@@ -59,7 +59,8 @@ These exist because each was a real vulnerability or bug in this codebase. Tests
 10. **Never return another user's email.** League members are serialised with `LeagueMemberResponse`, which has no email field — don't make it inherit from `UserResponse`.
 11. **After `await db.rollback()`, don't touch ORM objects loaded earlier** (including the `current_user`/`admin` from a dependency): rollback expires them and attribute access raises `MissingGreenlet` in async. Either raise immediately or read what you need first.
 12. **Token types are not interchangeable.** `deps.load_user_from_token` checks `type` and `ver`; reset and email-verification tokens are signed with *derived* keys (`security._reset_signing_key`, `_verify_signing_key`), never `JWT_SECRET_KEY` itself. Bump `user.token_version` whenever existing sessions should die.
-13. **Do not reintroduce Stripe, Pesapal, card payments, multi-currency, or "log in with FPL"** unless the user asks. FPL has no server-usable login and its terms forbid sharing account access; the backend only ever uses FPL's public endpoints.
+13. **Score a league from the team each member joined with** (`league_members.fpl_manager_id`, set by `crud.record_member_team` on create/join), never from `users.fpl_manager_id`. Manager IDs are public, so scoring the current link lets anyone re-link a top manager's team mid-league and take the pot.
+14. **Do not reintroduce Stripe, Pesapal, card payments, multi-currency, or "log in with FPL"** unless the user asks. FPL has no server-usable login and its terms forbid sharing account access; the backend only ever uses FPL's public endpoints.
 
 ## Backend architecture
 

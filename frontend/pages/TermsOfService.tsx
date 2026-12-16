@@ -24,7 +24,7 @@ const TermsOfService: React.FC = () => {
         <section>
           <h2 className="text-2xl font-semibold text-white mb-3">1. Acceptance of Terms</h2>
           <p>
-            By accessing or using FPL Nexus Leagues ("the Service"), you agree to be bound by these Terms of Service ("Terms"). If you disagree with any part of the terms, then you may not access the Service.
+            By accessing or using Fantasy Fusion ("the Service"), you agree to be bound by these Terms of Service ("Terms"). If you disagree with any part of the terms, then you may not access the Service.
           </p>
         </section>
 
@@ -59,7 +59,7 @@ const TermsOfService: React.FC = () => {
         <section>
           <h2 className="text-2xl font-semibold text-white mb-3">6. Disclaimers</h2>
           <p>
-            The Service is provided on an "AS IS" and "AS AVAILABLE" basis. FPL Nexus Leagues is not affiliated with the official Fantasy Premier League (FPL) or the Premier League. We do not guarantee the accuracy or timeliness of FPL data.
+            The Service is provided on an "AS IS" and "AS AVAILABLE" basis. Fantasy Fusion is not affiliated with the official Fantasy Premier League (FPL) or the Premier League. We do not guarantee the accuracy or timeliness of FPL data.
           </p>
         </section>
         

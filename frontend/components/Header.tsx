@@ -162,7 +162,7 @@ const Header = () => {
             <div className="flex justify-between items-center">
                <div className="flex items-center">
                 <TrophyIcon className="h-8 w-8 text-brand-primary-accent" />
-                <span className="ml-3 text-xl font-bold text-white">FPL Nexus</span>
+                <span className="ml-3 text-xl font-bold text-white">Fantasy Fusion</span>
               </div>
               <motion.button
                 onClick={() => setIsMenuOpen(false)}

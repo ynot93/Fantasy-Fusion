@@ -16,7 +16,7 @@ interface AuthContextValue {
   isAuthenticated: boolean;
   isLoading: boolean;
   login: (email: string, password: string) => Promise<AuthUser>;
-  signup: (email: string, password: string) => Promise<AuthUser>;
+  signup: (email: string, password: string, acceptTerms: boolean) => Promise<AuthUser>;
   // Replace the stored user (e.g. with the one returned by link/verify)
   setUser: (user: AuthUser) => void;
   // Re-fetch the user from /auth/me
@@ -89,8 +89,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return storeSession(await fantasyApi.login(email, password));
   }, [storeSession]);
 
-  const signup = useCallback(async (email: string, password: string) => {
-    return storeSession(await fantasyApi.signup(email, password));
+  const signup = useCallback(async (email: string, password: string, acceptTerms: boolean) => {
+    return storeSession(await fantasyApi.signup(email, password, acceptTerms));
   }, [storeSession]);
 
   const setUser = useCallback((user: AuthUser) => {

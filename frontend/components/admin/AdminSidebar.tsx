@@ -29,7 +29,7 @@ const AdminSidebar: React.FC = () => {
     <aside className="w-64 bg-brand-secondary border-r border-brand-border flex flex-col p-4">
       <div className="flex items-center mb-8 px-2">
         <TrophyIcon className="h-8 w-8 text-brand-primary-accent" />
-        <span className="ml-3 text-xl font-bold text-white">FPL Nexus Admin</span>
+        <span className="ml-3 text-xl font-bold text-white">Fantasy Fusion Admin</span>
       </div>
       <nav className="flex-1 space-y-2">
         {menuItems.map(item => (

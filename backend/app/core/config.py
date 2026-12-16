@@ -1,4 +1,5 @@
 from typing import Literal
+from urllib.parse import urlparse
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -98,6 +99,27 @@ class Settings(BaseSettings):
             problems.append("ALLOWED_HOSTS must list the real hostnames")
         if not self.SMTP_HOST:
             problems.append("SMTP_HOST must be set (reset and verification links would only be logged)")
+        # Defaults that only make sense on a laptop: emailed links and M-Pesa
+        # callbacks would point at localhost, and the browser app couldn't call the API.
+        for name, url in (("BACKEND_URL", self.BACKEND_URL), ("FRONTEND_URL", self.FRONTEND_URL)):
+            if _is_local(url):
+                problems.append(f"{name} must be the public URL, not {url}")
+        local_origins = [o for o in self.CORS_ORIGINS if _is_local(o)]
+        if local_origins:
+            problems.append(f"CORS_ORIGINS must not include local origins {local_origins}")
+        if self.ENVIRONMENT == "production":
+            for name, url in (("BACKEND_URL", self.BACKEND_URL), ("FRONTEND_URL", self.FRONTEND_URL)):
+                if urlparse(url).scheme != "https":
+                    problems.append(f"{name} must use https")
+            if self.MPESA_ENV != "live":
+                problems.append("MPESA_ENV must be live")
+            if self.TRUSTED_PROXY_COUNT < 1:
+                problems.append(
+                    "TRUSTED_PROXY_COUNT must match the proxies in front of the API "
+                    "(at 0 every user shares one rate-limit bucket)"
+                )
+            if self.FPL_VERIFICATION_LEAGUE_ID is None or not self.FPL_VERIFICATION_LEAGUE_CODE:
+                problems.append("FPL_VERIFICATION_LEAGUE_ID and _CODE must be set (no one could join a paid league)")
         if problems:
             raise ValueError(f"Unsafe configuration for ENVIRONMENT={self.ENVIRONMENT}: " + "; ".join(problems))
         return self
@@ -109,3 +131,8 @@ class Settings(BaseSettings):
     )
 
 settings = Settings()
+
+
+def _is_local(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.endswith(".localhost")

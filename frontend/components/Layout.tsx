@@ -37,7 +37,7 @@ const Footer: React.FC = () => {
           <div>
             <h3 className="text-sm font-semibold text-white tracking-wider uppercase">Contact</h3>
             <ul className="mt-4 space-y-2">
-              <li><a href="mailto:support@fplnexus.com" className="text-sm hover:text-white transition-colors">support@fantasyfusion.com</a></li>
+              <li><a href="mailto:support@fantasyfusion.com" className="text-sm hover:text-white transition-colors">support@fantasyfusion.com</a></li>
             </ul>
           </div>
         </div>

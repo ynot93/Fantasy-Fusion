@@ -1,8 +1,11 @@
 # app/tests/test_payments.py
+from datetime import datetime, timedelta, timezone
+
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.core.config import settings
+from app.db.admin.models import AuditLog
 from app.db.auth.models import User
 from app.db.payments.models import Transaction, Wallet
 from app.db.payments import crud as pay_crud
@@ -275,6 +278,97 @@ async def test_rejected_withdrawal_returns_the_funds(client, auth_headers, admin
 
 
 # ---------------------------------------------------------------- atomicity
+TIMEOUT_URL = f"/mpesa/b2c/timeout/{TEST_CALLBACK_SECRET}"
+
+
+def _settle_url(tx_id: int) -> str:
+    return f"/admin/transactions/withdrawals/{tx_id}/settle"
+
+
+async def _timed_out_withdrawal(client, auth_headers, db_session, fund) -> Transaction:
+    await fund(await _get_user_id(db_session), 9000)
+    resp = await client.post("/payments/wallet/withdraw", json={"amount_cents": 4000}, headers=auth_headers)
+    tx = await _tx(db_session, resp.json()["transaction_id"])
+    assert (await client.post(TIMEOUT_URL, json=_b2c_body(tx.provider_ref))).status_code == 200
+    tx = await _tx(db_session, tx.id)
+    assert tx.status.value == "PENDING"  # a timeout alone settles nothing
+    return tx
+
+
+@pytest.mark.asyncio
+async def test_timed_out_withdrawal_settled_as_refunded_returns_the_funds_once(
+    client, auth_headers, super_admin_headers, db_session, fund,
+):
+    tx = await _timed_out_withdrawal(client, auth_headers, db_session, fund)
+    assert await _balance(client, auth_headers) == 5000
+
+    r = await client.post(_settle_url(tx.id), json={"outcome": "refunded", "note": "Not on the M-Pesa statement"},
+                          headers=super_admin_headers)
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "FAILED"
+    assert await _balance(client, auth_headers) == 9000
+
+    again = await client.post(_settle_url(tx.id), json={"outcome": "refunded", "note": "Not on the M-Pesa statement"},
+                              headers=super_admin_headers)
+    assert again.status_code == 400
+    assert await _balance(client, auth_headers) == 9000
+
+    # a late result can't move it again
+    await client.post(B2C_URL, json=_b2c_body(tx.provider_ref, result_code=2001))
+    await client.post(B2C_URL, json=_b2c_body(tx.provider_ref))
+    assert (await _tx(db_session, tx.id)).status.value == "FAILED"
+    assert await _balance(client, auth_headers) == 9000
+
+    audit = (await db_session.execute(select(AuditLog).where(AuditLog.action == "withdrawal.settle_refunded"))).scalars().all()
+    assert [a.target_id for a in audit] == [str(tx.id)]
+
+
+@pytest.mark.asyncio
+async def test_timed_out_withdrawal_settled_as_paid_keeps_the_debit(
+    client, auth_headers, super_admin_headers, db_session, fund,
+):
+    tx = await _timed_out_withdrawal(client, auth_headers, db_session, fund)
+    r = await client.post(_settle_url(tx.id), json={"outcome": "paid", "note": "Receipt QK12AB34CD on statement"},
+                          headers=super_admin_headers)
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "SUCCEEDED"
+    # a late failure report doesn't refund money that was paid
+    await client.post(B2C_URL, json=_b2c_body(tx.provider_ref, result_code=2001))
+    assert (await _tx(db_session, tx.id)).status.value == "SUCCEEDED"
+    assert await _balance(client, auth_headers) == 5000
+
+
+@pytest.mark.asyncio
+async def test_withdrawal_still_in_flight_cannot_be_settled_until_it_is_stuck(
+    client, auth_headers, super_admin_headers, db_session, fund,
+):
+    await fund(await _get_user_id(db_session), 9000)
+    tx_id = (await client.post("/payments/wallet/withdraw", json={"amount_cents": 4000}, headers=auth_headers)).json()["transaction_id"]
+    body = {"outcome": "refunded", "note": "Not on the M-Pesa statement"}
+    early = await client.post(_settle_url(tx_id), json=body, headers=super_admin_headers)
+    assert early.status_code == 400
+    assert await _balance(client, auth_headers) == 5000
+
+    # its result callback never comes
+    await db_session.execute(
+        update(Transaction).where(Transaction.id == tx_id)
+        .values(updated_at=datetime.now(timezone.utc) - timedelta(hours=1))
+    )
+    await db_session.commit()
+    late = await client.post(_settle_url(tx_id), json=body, headers=super_admin_headers)
+    assert late.status_code == 200, late.text
+    assert await _balance(client, auth_headers) == 9000
+
+
+@pytest.mark.asyncio
+async def test_settling_a_withdrawal_is_super_admin_only(client, auth_headers, admin_headers, db_session, fund):
+    tx = await _timed_out_withdrawal(client, auth_headers, db_session, fund)
+    body = {"outcome": "refunded", "note": "Not on the M-Pesa statement"}
+    assert (await client.post(_settle_url(tx.id), json=body, headers=admin_headers)).status_code == 403
+    assert (await client.post(_settle_url(tx.id), json=body, headers=auth_headers)).status_code == 403
+    assert await _balance(client, auth_headers) == 5000
+
+
 @pytest.mark.asyncio
 async def test_wallet_changes_roll_back_with_the_rest_of_the_operation(db_session, make_user):
     """adjust_wallet_balance must not commit on its own: if a later step of the

@@ -7,7 +7,7 @@ from app.api.routes.payments import get_payments_service
 from app.core.rbac import require_role
 from app.db.admin.audit import record_audit
 from app.db.admin.enums import Role
-from app.db.admin.schemas import AdminTransaction, AdminTransactionUser, AdminRejectWithdrawal, AdminFinanceSummary
+from app.db.admin.schemas import AdminTransaction, AdminTransactionUser, AdminRejectWithdrawal, AdminSettleWithdrawal, AdminFinanceSummary
 from app.db.auth.models import User
 from app.db.payments.interfaces import PaymentError, ProviderError
 from app.db.payments.models import Transaction, TxStatus, TxType, Wallet, LeaguePot
@@ -128,6 +128,33 @@ async def reject_withdrawal(
         raise HTTPException(400, str(exc))
     record_audit(db, actor_user_id=admin.id, action="withdrawal.reject", target_type="tx", target_id=tx.id,
                  meta={"amount_cents": tx.amount_cents, "user_id": tx.user_id, "reason": payload.reason})
+    await db.commit()
+    await db.refresh(tx)
+    return _to_admin_tx(tx, await db.get(User, tx.user_id))
+
+
+@router.post("/withdrawals/{tx_id}/settle", response_model=AdminTransaction)
+async def settle_withdrawal(
+    tx_id: int,
+    payload: AdminSettleWithdrawal,
+    db: AsyncSession = Depends(get_db),
+    svc: PaymentsService = Depends(get_payments_service),
+    admin: User = Depends(require_role(Role.super_admin)),
+):
+    """Close a withdrawal stuck in PENDING (timed out, or its result callback
+    never came). Check the M-Pesa portal first: settling as refunded when the
+    money did go out pays the user twice."""
+    admin_id = admin.id
+    held = await db.get(Transaction, tx_id)
+    if held and held.user_id == admin_id:
+        raise HTTPException(400, "You can't settle your own withdrawal.")
+    try:
+        tx = await svc.settle_stuck_withdrawal(db, tx_id, paid=payload.outcome == "paid", note=payload.note)
+    except PaymentError as exc:
+        await db.rollback()
+        raise HTTPException(400, str(exc))
+    record_audit(db, actor_user_id=admin_id, action=f"withdrawal.settle_{payload.outcome}", target_type="tx",
+                 target_id=tx.id, meta={"amount_cents": tx.amount_cents, "user_id": tx.user_id, "note": payload.note})
     await db.commit()
     await db.refresh(tx)
     return _to_admin_tx(tx, await db.get(User, tx.user_id))

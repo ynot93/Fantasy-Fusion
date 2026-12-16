@@ -15,6 +15,11 @@ logger = logging.getLogger(__name__)
 
 _PROVIDER = "MPESA"
 _CURRENCY = "KES"
+# Note put on a withdrawal whose B2C request timed out at Safaricom
+WITHDRAW_TIMEOUT_NOTE = "Provider timed out - check M-Pesa before settling"
+# A PENDING withdrawal untouched this long has lost its result callback; B2C
+# normally answers within seconds.
+WITHDRAW_STUCK_AFTER = timedelta(minutes=30)
 
 
 def _scoped_key(user_id: int, idempotency_key: str | None) -> str | None:
@@ -219,6 +224,10 @@ class PaymentsService:
         if not tx or tx.type != TxType.WITHDRAW:
             return None
         if tx.status != TxStatus.PENDING:
+            if tx.status == TxStatus.FAILED:
+                # Refunded already (failure, rejection or an admin settlement), yet
+                # M-Pesa says the money went out: the user has been paid twice.
+                logger.error("Withdrawal %s reported paid by M-Pesa after it was refunded - recover the funds", tx.id)
             return tx
         await pay_crud.set_tx_status(db, tx, TxStatus.SUCCEEDED)
         await db.commit()
@@ -237,9 +246,34 @@ class PaymentsService:
         tx = await pay_crud.get_tx_by_provider_ref(db, provider, provider_ref, for_update=True)
         if not tx or tx.type != TxType.WITHDRAW or tx.status != TxStatus.PENDING:
             return tx
-        tx.error = "Provider timed out - check M-Pesa before settling"
+        tx.error = WITHDRAW_TIMEOUT_NOTE
         await db.commit()
         logger.error("Withdrawal %s timed out at the provider and needs manual reconciliation", tx.id)
+        return tx
+
+    async def settle_stuck_withdrawal(self, db: AsyncSession, tx_id: int, *, paid: bool, note: str) -> Transaction:
+        """Close a withdrawal whose result never arrived, once an admin has
+        checked M-Pesa: `paid` marks it succeeded (the funds were already
+        debited), otherwise the funds go back to the wallet. Only a PENDING
+        withdrawal that timed out or has sat untouched past WITHDRAW_STUCK_AFTER
+        qualifies, so one still in flight can't be settled from under its
+        callback. Does NOT commit: the route audits it in the same commit."""
+        tx = await pay_crud.get_tx_for_update(db, tx_id)
+        if not tx or tx.type != TxType.WITHDRAW:
+            raise PaymentError("Withdrawal not found")
+        if tx.status != TxStatus.PENDING:
+            raise PaymentError("Only a pending withdrawal can be settled")
+        updated = tx.updated_at or tx.created_at
+        if updated.tzinfo is None:  # SQLite returns naive UTC
+            updated = updated.replace(tzinfo=timezone.utc)
+        timed_out = tx.error == WITHDRAW_TIMEOUT_NOTE
+        if not timed_out and datetime.now(timezone.utc) - updated < WITHDRAW_STUCK_AFTER:
+            raise PaymentError("This withdrawal may still be in progress. Wait for M-Pesa's result before settling it.")
+        if paid:
+            await pay_crud.set_tx_status(db, tx, TxStatus.SUCCEEDED, error=f"Settled as paid: {note}")
+        else:
+            await pay_crud.adjust_wallet_balance(db, tx.user_id, tx.amount_cents)
+            await pay_crud.set_tx_status(db, tx, TxStatus.FAILED, error=f"Settled as refunded: {note}")
         return tx
 
     async def approve_withdrawal(self, db: AsyncSession, tx_id: int):

@@ -34,7 +34,7 @@ def verification_league(monkeypatch):
 
 
 async def _signup(client, email=TEST_EMAIL, password=TEST_PASSWORD):
-    resp = await client.post("/auth/signup", json={"email": email, "password": password})
+    resp = await client.post("/auth/signup", json={"email": email, "password": password, "accept_terms": True})
     assert resp.status_code == status.HTTP_201_CREATED, resp.text
     return {"Authorization": f"Bearer {resp.json()['access_token']}"}
 
@@ -87,7 +87,7 @@ async def test_adapter_get_entry_picks_needs_no_cookie():
 
 @pytest.mark.asyncio
 async def test_signup_creates_user_with_hashed_password(client, db_session: AsyncSession):
-    resp = await client.post("/auth/signup", json={"email": "New.User@Test.com", "password": TEST_PASSWORD})
+    resp = await client.post("/auth/signup", json={"email": "New.User@Test.com", "password": TEST_PASSWORD, "accept_terms": True})
     assert resp.status_code == status.HTTP_201_CREATED
     body = resp.json()
     assert body["user"]["email"] == "new.user@test.com"
@@ -96,19 +96,29 @@ async def test_signup_creates_user_with_hashed_password(client, db_session: Asyn
 
     user = (await db_session.execute(select(models.User).where(models.User.email == "new.user@test.com"))).scalars().one()
     assert user.hashed_password != TEST_PASSWORD
+    assert user.terms_accepted_at is not None
 
 
 @pytest.mark.asyncio
 async def test_signup_duplicate_email_conflicts(client):
     await _signup(client)
-    resp = await client.post("/auth/signup", json={"email": TEST_EMAIL.upper(), "password": TEST_PASSWORD})
+    resp = await client.post("/auth/signup", json={"email": TEST_EMAIL.upper(), "password": TEST_PASSWORD, "accept_terms": True})
     assert resp.status_code == status.HTTP_409_CONFLICT
 
 
 @pytest.mark.asyncio
 async def test_signup_rejects_short_password(client):
-    resp = await client.post("/auth/signup", json={"email": TEST_EMAIL, "password": "short"})
+    resp = await client.post("/auth/signup", json={"email": TEST_EMAIL, "password": "short", "accept_terms": True})
     assert resp.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consent", [{}, {"accept_terms": False}])
+async def test_signup_requires_age_and_terms_confirmation(client, db_session: AsyncSession, consent):
+    resp = await client.post("/auth/signup", json={"email": "minor@test.com", "password": TEST_PASSWORD, **consent})
+    assert resp.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert "18 or older" in resp.json()["detail"][0]["msg"]
+    assert (await db_session.execute(select(models.User).where(models.User.email == "minor@test.com"))).scalars().first() is None
 
 
 @pytest.mark.asyncio

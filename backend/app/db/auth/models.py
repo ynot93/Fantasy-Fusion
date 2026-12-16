@@ -22,6 +22,9 @@ class User(Base):
     token_version: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
 
     kyc_level: Mapped[int] = mapped_column(Integer, default=0)  # optional
+    # When the user confirmed they are 18+ and accepted the Terms at signup.
+    # Null for accounts created before that checkbox existed.
+    terms_accepted_at: Mapped[DateTime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_login_at: Mapped[DateTime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[DateTime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 

@@ -29,7 +29,7 @@ def sent_emails(monkeypatch):
 
 
 async def _signup(client, email=EMAIL, password=OLD_PASSWORD):
-    resp = await client.post("/auth/signup", json={"email": email, "password": password})
+    resp = await client.post("/auth/signup", json={"email": email, "password": password, "accept_terms": True})
     assert resp.status_code == status.HTTP_201_CREATED, resp.text
     return resp.json()
 

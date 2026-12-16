@@ -30,6 +30,13 @@ const typeColors: Record<Transaction['type'], string> = {
 
 const ksh = (n: number) => `Ksh ${n.toLocaleString()}`;
 
+// Matches the API: a pending withdrawal can be settled by hand once M-Pesa has
+// timed out on it or no result has arrived for this long.
+const STUCK_AFTER_MS = 30 * 60 * 1000;
+const isStuckWithdrawal = (tx: AdminTransaction) =>
+    tx.type === 'withdrawal' && tx.status === 'Pending' &&
+    ((tx.note ?? '').toLowerCase().includes('timed out') || Date.now() - new Date(tx.date).getTime() > STUCK_AFTER_MS);
+
 const Transactions: React.FC = () => {
     const { user: admin } = useAuth();
     const [summary, setSummary] = useState<FinanceSummary | null>(null);
@@ -76,6 +83,8 @@ const Transactions: React.FC = () => {
     }, [transactions, searchTerm, statusFilter, typeFilter]);
 
     const awaitingApproval = useMemo(() => transactions.filter(tx => tx.status === 'Awaiting approval'), [transactions]);
+    const isSuperAdmin = admin?.role === 'super_admin';
+    const stuck = useMemo(() => (isSuperAdmin ? transactions.filter(isStuckWithdrawal) : []), [transactions, isSuperAdmin]);
 
     const handleApprove = async (tx: AdminTransaction) => {
         if (!window.confirm(`Send ${ksh(Math.abs(tx.amount))} to ${tx.destination} for ${tx.user.name}? This cannot be undone.`)) return;
@@ -95,6 +104,23 @@ const Transactions: React.FC = () => {
         }
         setBusyId(tx.id);
         const result = await fantasyApi.rejectWithdrawal(tx.id, reason.trim());
+        setBusyId(null);
+        setNotice({ ok: result.success, text: result.message });
+        fetchData();
+    };
+
+    const handleSettle = async (tx: AdminTransaction, outcome: 'paid' | 'refunded') => {
+        const question = outcome === 'paid'
+            ? `You found this ${ksh(Math.abs(tx.amount))} payment to ${tx.destination} on the M-Pesa statement. Enter the M-Pesa receipt number or a note:`
+            : `You confirmed on the M-Pesa statement that ${ksh(Math.abs(tx.amount))} was NOT sent to ${tx.destination}. The funds go back to ${tx.user.name}'s wallet; if the money did go out, they are paid twice. Enter a note:`;
+        const note = window.prompt(question);
+        if (note === null) return;
+        if (note.trim().length < 5) {
+            setNotice({ ok: false, text: 'Give a note of at least 5 characters.' });
+            return;
+        }
+        setBusyId(tx.id);
+        const result = await fantasyApi.settleWithdrawal(tx.id, outcome, note.trim());
         setBusyId(null);
         setNotice({ ok: result.success, text: result.message });
         fetchData();
@@ -160,6 +186,34 @@ const Transactions: React.FC = () => {
                                         <button onClick={() => handleReject(tx)} disabled={busyId === tx.id} className="bg-brand-secondary border border-brand-border text-white font-semibold py-2 px-4 rounded-lg disabled:opacity-50">Reject</button>
                                         <button onClick={() => handleApprove(tx)} disabled={busyId === tx.id} className="bg-green-600/80 hover:bg-green-700 border border-green-500 text-white font-semibold py-2 px-4 rounded-lg disabled:opacity-50">
                                             {busyId === tx.id ? 'Working…' : 'Approve & send'}
+                                        </button>
+                                    </div>
+                                )}
+                            </div>
+                        ))}
+                    </div>
+                </section>
+            )}
+
+            {stuck.length > 0 && (
+                <section className="mb-10">
+                    <h2 className="text-2xl font-bold text-white mb-2">Stuck Withdrawals ({stuck.length})</h2>
+                    <p className="text-sm text-slate-400 mb-4">M-Pesa never confirmed these. Look each one up on the M-Pesa statement before settling it.</p>
+                    <div className="space-y-3">
+                        {stuck.map(tx => (
+                            <div key={tx.id} className="bg-brand-secondary/50 rounded-lg border border-red-500/40 p-4 flex flex-wrap items-center gap-4 justify-between">
+                                <div>
+                                    <p className="font-semibold text-white">{tx.user.name} <span className="text-slate-400 font-normal">· {tx.user.email}</span></p>
+                                    <p className="text-sm text-slate-300">{ksh(Math.abs(tx.amount))} to {tx.destination ?? 'unknown number'} · requested {new Date(tx.date).toLocaleString()}</p>
+                                    {tx.note && <p className="text-xs text-slate-400">{tx.note}</p>}
+                                </div>
+                                {tx.user.id === admin?.id ? (
+                                    <p className="text-sm text-slate-400">Your own withdrawal — another super admin must settle it.</p>
+                                ) : (
+                                    <div className="flex gap-3">
+                                        <button onClick={() => handleSettle(tx, 'refunded')} disabled={busyId === tx.id} className="bg-brand-secondary border border-brand-border text-white font-semibold py-2 px-4 rounded-lg disabled:opacity-50">Not paid: refund</button>
+                                        <button onClick={() => handleSettle(tx, 'paid')} disabled={busyId === tx.id} className="bg-green-600/80 hover:bg-green-700 border border-green-500 text-white font-semibold py-2 px-4 rounded-lg disabled:opacity-50">
+                                            {busyId === tx.id ? 'Working…' : 'Paid on M-Pesa'}
                                         </button>
                                     </div>
                                 )}

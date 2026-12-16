@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import secrets
 from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -45,6 +46,7 @@ async def create_user(db: AsyncSession, user: schemas.UserCreate) -> models.User
         status=models.UserStatus.active,
         is_locked=False,
         kyc_level=0,
+        terms_accepted_at=datetime.now(timezone.utc),
     )
     db.add(db_user)
     await db.commit()

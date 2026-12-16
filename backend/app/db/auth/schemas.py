@@ -1,5 +1,5 @@
 from typing import Optional
-from pydantic import BaseModel, EmailStr, ConfigDict, Field
+from pydantic import BaseModel, EmailStr, ConfigDict, Field, field_validator
 
 
 class UserCreate(BaseModel):
@@ -7,6 +7,16 @@ class UserCreate(BaseModel):
     email: EmailStr
     # bcrypt only looks at the first 72 bytes, so reject longer rather than silently truncate
     password: str = Field(min_length=8, max_length=72)
+    # The signup checkbox: "I am 18 or older and accept the Terms of Service and
+    # Privacy Policy". Must be true; the moment is recorded on the user.
+    accept_terms: bool = Field(default=False, validate_default=True)
+
+    @field_validator("accept_terms")
+    @classmethod
+    def _must_accept_terms(cls, v: bool) -> bool:
+        if not v:
+            raise ValueError("You must be 18 or older and accept the Terms of Service to create an account.")
+        return v
 
 
 class PasswordResetRequest(BaseModel):

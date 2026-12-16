@@ -280,8 +280,10 @@ export const fantasyApi = {
   login: async (email: string, password: string) =>
     toTokens(await apiFetch<BackendTokenResponse>('/auth/login', { method: 'POST', body: { email, password }, auth: false })),
 
-  signup: async (email: string, password: string) =>
-    toTokens(await apiFetch<BackendTokenResponse>('/auth/signup', { method: 'POST', body: { email, password }, auth: false })),
+  signup: async (email: string, password: string, acceptTerms: boolean) =>
+    toTokens(await apiFetch<BackendTokenResponse>('/auth/signup', {
+      method: 'POST', body: { email, password, accept_terms: acceptTerms }, auth: false,
+    })),
 
   refreshSession: async (refreshToken: string) =>
     toTokens(await apiFetch<BackendTokenResponse>('/auth/refresh', { method: 'POST', body: { refresh_token: refreshToken }, auth: false })),
@@ -527,6 +529,14 @@ export const fantasyApi = {
       await apiFetch(`/admin/transactions/withdrawals/${transactionId}/reject`, { method: 'POST', body: { reason } });
       return 'Withdrawal rejected and the funds returned to the user.';
     }, 'Could not reject this withdrawal.'),
+
+  settleWithdrawal: (transactionId: string, outcome: 'paid' | 'refunded', note: string): Promise<Result> =>
+    attempt(async () => {
+      await apiFetch(`/admin/transactions/withdrawals/${transactionId}/settle`, { method: 'POST', body: { outcome, note } });
+      return outcome === 'paid'
+        ? 'Withdrawal marked as paid.'
+        : 'Withdrawal marked as not paid and the funds returned to the user.';
+    }, 'Could not settle this withdrawal.'),
 
   // ---------------------------------------------------------------- admin: content
   getContentPages: async (): Promise<ContentPage[]> =>
