@@ -250,3 +250,13 @@ async def test_app_config_reports_the_configured_versions(client, monkeypatch):
     assert body["min_version_android"] == "1.2.0"
     assert body["android_apk_url"] == "https://example.com/app.apk"
     assert body["min_version_ios"] is None
+
+
+def test_container_does_not_let_uvicorn_trust_forwarded_headers():
+    """With --forwarded-allow-ips='*' uvicorn sets the client address to the
+    leftmost X-Forwarded-For entry, which the caller writes - defeating the
+    rate limits and the M-Pesa IP allow-list. client_ip() handles the header."""
+    from pathlib import Path
+    cmd = (Path(__file__).resolve().parents[2] / "Dockerfile").read_text()
+    assert "--no-proxy-headers" in cmd
+    assert "forwarded-allow-ips" not in cmd

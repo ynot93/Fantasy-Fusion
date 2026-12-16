@@ -16,11 +16,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.admin.enums import LeagueStatus
 from app.db.admin.models import LeaguePayout
+from app.db.leagues import crud as league_crud
 from app.db.leagues.models import League, LeagueStanding, DEFAULT_PRIZE_SCHEME
 from app.db.payments import crud as pay_crud
 from app.db.payments.interfaces import PaymentError
 from app.db.payments.models import Transaction, TxStatus, TxType
-from app.services.fpl_adapter import FPLAdapter
+from app.services.fpl_adapter import FPLAdapter, FPLEntryNotFound
 
 logger = logging.getLogger(__name__)
 
@@ -114,21 +115,32 @@ def assign_ranks(scores: dict[int, int]) -> dict[int, int]:
 
 async def sync_league_standings(db: AsyncSession, adapter: FPLAdapter, league: League) -> int:
     """Recompute every member's score from FPL. Does not commit. Returns members scored.
-    If any member's history can't be fetched the whole sync is abandoned, so a
-    leaderboard is never a mix of fresh and missing scores."""
+
+    Each member is scored with the FPL team they joined with (league_members),
+    not whatever team their account links today. If FPL can't be reached for any
+    member the whole sync is abandoned, so a leaderboard is never a mix of fresh
+    and missing scores. A team FPL no longer has (404, e.g. deleted) scores 0, so
+    one deleted team can't hold the league - and its pot - open forever."""
     if league.start_event is None or league.end_event is None:
         return 0
+    teams = await league_crud.get_member_teams(db, league.id)
     scores: dict[int, int] = {}
     through: dict[int, int | None] = {}
     names: dict[int, tuple[str | None, str | None]] = {}
     for member in league.members:
-        if member.fpl_manager_id is None:
+        manager_id = teams.get(member.id)
+        if manager_id is None:
             scores[member.id], through[member.id], names[member.id] = 0, None, (None, None)
             continue
-        history = await adapter.get_entry_history(member.fpl_manager_id, use_cache=False)
+        try:
+            history = await adapter.get_entry_history(manager_id, use_cache=False)
+        except FPLEntryNotFound:
+            logger.warning("League %s: FPL team %s of user %s no longer exists; scoring 0", league.id, manager_id, member.id)
+            scores[member.id], through[member.id], names[member.id] = 0, None, (None, None)
+            continue
         scores[member.id], through[member.id] = score_history(history, league.start_event, league.end_event)
         try:
-            entry = await adapter.get_entry(member.fpl_manager_id)
+            entry = await adapter.get_entry(manager_id)
             manager = f"{entry.get('player_first_name', '')} {entry.get('player_last_name', '')}".strip() or None
             names[member.id] = (entry.get("name"), manager)
         except Exception:

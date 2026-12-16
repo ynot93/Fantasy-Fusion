@@ -1,5 +1,5 @@
 import secrets
-from sqlalchemy import or_
+from sqlalchemy import or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from app.db.leagues import models
@@ -8,6 +8,24 @@ from app.db.payments.models import LeaguePot
 
 def new_invite_code() -> str:
     return secrets.token_hex(4)  # 8-char hex code
+
+
+async def record_member_team(db: AsyncSession, league_id: int, user_id: int, fpl_manager_id: int | None) -> None:
+    """Pin the FPL team a member is scored with. Call after the membership row is flushed."""
+    await db.execute(
+        update(models.league_members)
+        .where(models.league_members.c.league_id == league_id, models.league_members.c.user_id == user_id)
+        .values(fpl_manager_id=fpl_manager_id)
+    )
+
+
+async def get_member_teams(db: AsyncSession, league_id: int) -> dict[int, int | None]:
+    """user_id -> the FPL team that member joined the league with."""
+    rows = await db.execute(
+        select(models.league_members.c.user_id, models.league_members.c.fpl_manager_id)
+        .where(models.league_members.c.league_id == league_id)
+    )
+    return {user_id: manager_id for user_id, manager_id in rows.all()}
 
 
 async def get_league_by_code(db: AsyncSession, code: str, *, for_update: bool = False):

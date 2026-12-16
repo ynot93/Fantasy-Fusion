@@ -160,6 +160,7 @@ async def create_league(
     db.add(league)
     try:
         await db.flush()
+        await crud.record_member_team(db, league.id, current_user.id, current_user.fpl_manager_id)
         await svc.charge_entry_fee(db, user_id=current_user.id, league_id=league.id, amount_cents=league.entry_fee_cents)
         await db.commit()
     except IntegrityError:
@@ -210,6 +211,7 @@ async def join_league(
         league.members.append(current_user)
         try:
             await db.flush()
+            await crud.record_member_team(db, league.id, current_user.id, current_user.fpl_manager_id)
             await svc.charge_entry_fee(db, user_id=current_user.id, league_id=league.id, amount_cents=league.entry_fee_cents)
             await db.commit()
         except PaymentError as exc:

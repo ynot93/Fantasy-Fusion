@@ -23,4 +23,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 
 # One worker: the login rate limiter and the FPL cache live in process memory.
 # Migrations run first so a deploy can never serve code ahead of its schema.
-CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips='*'"]
+# --no-proxy-headers: uvicorn must not rewrite the client address from
+# X-Forwarded-For (with '*' it takes the leftmost entry, which the caller
+# controls). The app reads that header itself, per TRUSTED_PROXY_COUNT.
+CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers"]

@@ -6,6 +6,7 @@ from app.db.admin.models import LeaguePayout
 from app.db.leagues.models import League, LeagueStanding
 from app.db.payments.models import LeaguePot
 from app.services import league_engine
+from app.services.fpl_adapter import FPLEntryNotFound
 from app.services.league_engine import compute_payouts, assign_ranks, score_history
 from app.tests.conftest import make_events
 
@@ -229,6 +230,63 @@ async def test_fpl_failure_leaves_standings_untouched(client, auth_headers, make
     # the league did not start half-way either; next run retries cleanly
     detail = (await client.get(f"/leagues/{league['id']}", headers=auth_headers)).json()
     assert detail["status"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_relinking_another_team_mid_league_does_not_change_whose_points_count(
+    client, auth_headers, make_user, db_session, mock_fpl_adapter,
+):
+    """Manager IDs are public: re-linking a top manager's team just before the
+    end must not win the league with their points."""
+    league = (await client.post("/leagues/", json={"name": "Pinned", "start_event": 1, "end_event": 2}, headers=auth_headers)).json()
+    other = await make_user()  # manager 800001
+    assert (await client.post("/leagues/join", json={"code": league["code"]}, headers=other["headers"])).status_code == 200
+
+    scores = {900002: {1: 10, 2: 10}, 800001: {1: 50, 2: 50}, 777777: {1: 100, 2: 100}}
+
+    async def history(manager_id, **_):
+        return _history(scores[manager_id])
+    mock_fpl_adapter.get_entry_history.side_effect = history
+
+    mock_fpl_adapter.bootstrap_static.return_value = {"events": make_events(locked_through=1)}
+    await league_engine.run_lifecycle(db_session, mock_fpl_adapter)
+
+    # Creator swaps to someone else's high-scoring team mid-league
+    relink = await client.post("/fpl/link", json={"team": "777777"}, headers=auth_headers)
+    assert relink.status_code == 200, relink.text
+
+    mock_fpl_adapter.bootstrap_static.return_value = {"events": make_events(locked_through=2, final_through=2)}
+    await league_engine.run_lifecycle(db_session, mock_fpl_adapter)
+    detail = (await client.get(f"/leagues/{league['id']}", headers=auth_headers)).json()
+    assert detail["status"] == "completed"
+    rows = {m["id"]: (m["points"], m["rank"]) for m in detail["members"]}
+    creator_id = (await client.get("/auth/me", headers=auth_headers)).json()["id"]
+    assert rows == {other["id"]: (100, 1), creator_id: (20, 2)}
+    assert 777777 not in [c.args[0] for c in mock_fpl_adapter.get_entry_history.call_args_list]
+
+
+@pytest.mark.asyncio
+async def test_deleted_fpl_team_scores_zero_and_the_league_still_completes(
+    client, auth_headers, make_user, db_session, mock_fpl_adapter,
+):
+    league = (await client.post("/leagues/", json={"name": "Deleted", "start_event": 1, "end_event": 2}, headers=auth_headers)).json()
+    other = await make_user()  # manager 800001, deleted on FPL
+    assert (await client.post("/leagues/join", json={"code": league["code"]}, headers=other["headers"])).status_code == 200
+
+    async def history(manager_id, **_):
+        if manager_id == 800001:
+            raise FPLEntryNotFound(f"/entry/{manager_id}/history/")
+        return _history({1: 30, 2: 40})
+    mock_fpl_adapter.get_entry_history.side_effect = history
+
+    mock_fpl_adapter.bootstrap_static.return_value = {"events": make_events(locked_through=2, final_through=2)}
+    summary = await league_engine.run_lifecycle(db_session, mock_fpl_adapter)
+    assert summary["errors"] == 0
+    assert summary["completed"] == 1
+    detail = (await client.get(f"/leagues/{league['id']}", headers=auth_headers)).json()
+    assert detail["status"] == "completed"
+    deleted_row = next(m for m in detail["members"] if m["id"] == other["id"])
+    assert (deleted_row["points"], deleted_row["rank"]) == (0, 2)
 
 
 @pytest.mark.asyncio

@@ -8,7 +8,11 @@ league_members = Table(
     "league_members",
     Base.metadata,
     Column("user_id", Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
-    Column("league_id", Integer, ForeignKey("leagues.id", ondelete="CASCADE"), primary_key=True)
+    Column("league_id", Integer, ForeignKey("leagues.id", ondelete="CASCADE"), primary_key=True),
+    # The FPL team the member joined with. The league is scored from this, never
+    # from users.fpl_manager_id: re-linking a different team mid-league must not
+    # change whose points count.
+    Column("fpl_manager_id", Integer, nullable=True),
 )
 
 DEFAULT_PRIZE_SCHEME = {"first": 60, "second": 30, "third": 10}  # % of the pot
